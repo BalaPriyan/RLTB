@@ -1,1 +1,11 @@
-mltbenv/*
+target/
+.git/
+.env
+*.session
+*.session-wal
+*.session-shm
+*.log
+access.json
+.restartmsg
+log.txt
+private_files/

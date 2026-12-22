@@ -1,0 +1,1058 @@
+//! Python-parity `/ytdl` (alias `/yt`) selection menus and lifecycle integrated
+//! with the shared `/status` dashboard (`StatusUi` + `TaskManager`).
+//!
+//! All text, toasts, and button labels are loaded from `resources/locales/en.json`
+//! via [`mltb_core::ui`].
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
+
+use grammers_client::Client;
+use grammers_client::message::{Message as GrMessage, ReplyMarkup};
+use grammers_client::update::CallbackQuery;
+use mltb_core::{BotError, escape_html, ui};
+use mltb_database::MongoDatabase;
+use mltb_downloader::common::{format_bytes, validate_media_url};
+use mltb_downloader::rdlp::{
+    AUDIO_FORMATS, GroupedFormats, MP3_BITRATES, PLAYLIST_HEIGHTS, SELECTION_TIMEOUT,
+    download_format, extract_any, group_formats_from_extracted,
+};
+use mltb_macros::format_duration_compact;
+use mltb_scheduler::{TaskRecord, TaskStatus};
+use mltb_security::redact_error;
+use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
+use mltb_uploader::telegram::{UploadOptions, upload_file_with_progress};
+use rdlp::Extracted;
+use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::time::timeout;
+use tracing::{info, warn};
+
+use crate::help_ui;
+use crate::settings_store::SettingsStore;
+use crate::transfer_opts::{
+    QueueLimits, apply_name_substitute, apply_prefix, is_extension_allowed, split_file_if_needed,
+};
+
+/// Maximum number of concurrent cached format-selection menus.
+const MAX_SESSIONS: usize = 100;
+
+/// Build a Telegram supergroup message link (`https://t.me/c/<internal_id>/<mid>`),
+/// matching Python's `self.message.link` for `INCOMPLETE_TASK_NOTIFIER`.
+#[must_use]
+fn task_message_link(chat_id: i64, mid: i32) -> Option<String> {
+    const SUPERGROUP_OFFSET: i64 = -1_000_000_000_000;
+    if chat_id < SUPERGROUP_OFFSET {
+        let internal_id = (-chat_id) - 1_000_000_000_000;
+        Some(format!("https://t.me/c/{internal_id}/{mid}"))
+    } else {
+        None
+    }
+}
+
+/// Base directory for temporary downloads.
+const DOWNLOAD_ROOT: &str = "downloads";
+
+/// Cached selection session keyed by short ID (keeps callback payloads < 64 bytes).
+struct YtdlSession {
+    owner_user_id: Option<i64>,
+    cmd_mid: i32,
+    chat_id: i64,
+    extracted: Arc<Extracted>,
+    grouped: Arc<GroupedFormats>,
+    group_keys: Vec<String>,
+    started_at: Instant,
+    picked: Arc<Notify>,
+    selected: Option<String>,
+    cancelled: bool,
+}
+
+impl YtdlSession {
+    fn remaining_text(&self) -> String {
+        let elapsed = self.started_at.elapsed();
+        let left = SELECTION_TIMEOUT.saturating_sub(elapsed).as_secs();
+        format_duration_compact!(left)
+    }
+}
+
+/// Shared manager for `rdlp`, Python-parity `YtSelection` sub-menus, and transfers.
+pub struct YtdlManager {
+    rdlp: rdlp::Client,
+    status_ui: Arc<crate::status_ui::StatusUi>,
+    settings_store: Arc<SettingsStore>,
+    queues: QueueLimits,
+    db: Option<Arc<MongoDatabase>>,
+    known_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
+    sessions: Mutex<HashMap<String, YtdlSession>>,
+    next_id: AtomicU64,
+    secrets: Arc<[String]>,
+}
+
+impl YtdlManager {
+    /// Initialize a new manager backed by a shared `rdlp::Client` and [`StatusUi`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        rdlp: rdlp::Client,
+        status_ui: Arc<crate::status_ui::StatusUi>,
+        settings_store: Arc<SettingsStore>,
+        queues: QueueLimits,
+        db: Option<Arc<MongoDatabase>>,
+        secrets: Arc<[String]>,
+    ) -> Self {
+        Self {
+            rdlp,
+            status_ui,
+            settings_store,
+            queues,
+            db,
+            known_peers: RwLock::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            secrets,
+        }
+    }
+
+    /// Cache a seen `PeerRef` so `LEECH_DUMP_CHAT` can be resolved without `getDialogs`.
+    pub async fn remember_peer(&self, chat_id: i64, peer: grammers_session::types::PeerRef) {
+        if chat_id != 0 {
+            self.known_peers.write().await.insert(chat_id, peer);
+        }
+    }
+
+    fn alloc_id(&self) -> String {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        format!("y{n:x}")
+    }
+
+    /// Remove cached interactive format-selection sessions for a specific chat (`/clearlocals`).
+    pub async fn clear_sessions_for_chat(&self, chat_id: i64) -> usize {
+        let mut map = self.sessions.lock().await;
+        let ids: Vec<String> = map
+            .iter()
+            .filter(|(_, s)| s.chat_id == chat_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in &ids {
+            if let Some(session) = map.remove(id) {
+                session.picked.notify_one();
+            }
+        }
+        ids.len()
+    }
+
+    fn build_main_menu(sid: &str, session: &YtdlSession) -> (String, ReplyMarkup) {
+        let tpl = ui();
+        let mut bm = ButtonMaker::new();
+        let timeout_str = session.remaining_text();
+
+        if session.grouped.is_playlist {
+            for h in PLAYLIST_HEIGHTS {
+                bm.data_button(
+                    tpl.render("ytdl.playlist_mp4_button", &[("height", h)]),
+                    format!("yq:pl:{sid}:{h}|mp4"),
+                    ButtonPosition::Body,
+                );
+                bm.data_button(
+                    tpl.render("ytdl.playlist_webm_button", &[("height", h)]),
+                    format!("yq:pl:{sid}:{h}|webm"),
+                    ButtonPosition::Body,
+                );
+            }
+            bm.data_button(
+                tpl.get("buttons.mp3"),
+                format!("yq:mp3:{sid}"),
+                ButtonPosition::Body,
+            );
+            bm.data_button(
+                tpl.get("buttons.audio_formats"),
+                format!("yq:au:{sid}"),
+                ButtonPosition::Body,
+            );
+            bm.data_button(
+                tpl.get("buttons.best_videos"),
+                format!("yq:bv:{sid}"),
+                ButtonPosition::Body,
+            );
+            bm.data_button(
+                tpl.get("buttons.best_audios"),
+                format!("yq:ba:{sid}"),
+                ButtonPosition::Body,
+            );
+            bm.data_button(
+                tpl.get("buttons.cancel"),
+                format!("yq:cx:{sid}"),
+                ButtonPosition::Footer,
+            );
+            let safe_title = escape_html(&session.grouped.title);
+            let msg = tpl.render(
+                "ytdl.choose_playlist",
+                &[("title", &safe_title), ("timeout", &timeout_str)],
+            );
+            (msg, bm.build_menu(3, 8, 8))
+        } else {
+            for (g_idx, key) in session.group_keys.iter().enumerate() {
+                if let Some(variants) = session.grouped.groups.get(key) {
+                    if variants.len() == 1 {
+                        let size_str = format_bytes(variants[0].size);
+                        bm.data_button(
+                            tpl.render(
+                                "ytdl.single_variant_button",
+                                &[("key", key), ("size", &size_str)],
+                            ),
+                            format!("yq:s:{sid}:{g_idx}:0"),
+                            ButtonPosition::Body,
+                        );
+                    } else {
+                        bm.data_button(key, format!("yq:d:{sid}:{g_idx}"), ButtonPosition::Body);
+                    }
+                }
+            }
+            bm.data_button(
+                tpl.get("buttons.mp3"),
+                format!("yq:mp3:{sid}"),
+                ButtonPosition::Body,
+            );
+            bm.data_button(
+                tpl.get("buttons.audio_formats"),
+                format!("yq:au:{sid}"),
+                ButtonPosition::Body,
+            );
+            bm.data_button(
+                tpl.get("buttons.best_video"),
+                format!("yq:bv:{sid}"),
+                ButtonPosition::Body,
+            );
+            bm.data_button(
+                tpl.get("buttons.best_audio"),
+                format!("yq:ba:{sid}"),
+                ButtonPosition::Body,
+            );
+            bm.data_button(
+                tpl.get("buttons.cancel"),
+                format!("yq:cx:{sid}"),
+                ButtonPosition::Footer,
+            );
+            let safe_title = escape_html(&session.grouped.title);
+            let msg = tpl.render(
+                "ytdl.choose_video",
+                &[("title", &safe_title), ("timeout", &timeout_str)],
+            );
+            (msg, bm.build_menu(2, 8, 8))
+        }
+    }
+
+    fn build_bitrate_menu(
+        sid: &str,
+        session: &YtdlSession,
+        g_idx: usize,
+    ) -> Option<(String, ReplyMarkup)> {
+        let tpl = ui();
+        let key = session.group_keys.get(g_idx)?;
+        let variants = session.grouped.groups.get(key)?;
+        let mut bm = ButtonMaker::new();
+        for (v_idx, v) in variants.iter().enumerate() {
+            let size_str = format_bytes(v.size);
+            bm.data_button(
+                tpl.render(
+                    "ytdl.bitrate_button",
+                    &[("tbr", &v.tbr_key), ("size", &size_str)],
+                ),
+                format!("yq:s:{sid}:{g_idx}:{v_idx}"),
+                ButtonPosition::Body,
+            );
+        }
+        bm.data_button(
+            tpl.get("buttons.back"),
+            format!("yq:bk:{sid}"),
+            ButtonPosition::Footer,
+        );
+        bm.data_button(
+            tpl.get("buttons.cancel"),
+            format!("yq:cx:{sid}"),
+            ButtonPosition::Footer,
+        );
+        let safe_group = escape_html(key);
+        let msg = tpl.render(
+            "ytdl.choose_bitrate",
+            &[
+                ("group", &safe_group),
+                ("timeout", &session.remaining_text()),
+            ],
+        );
+        Some((msg, bm.build_menu(2, 8, 8)))
+    }
+
+    fn build_mp3_menu(sid: &str, session: &YtdlSession) -> (String, ReplyMarkup) {
+        let tpl = ui();
+        let plural = if session.grouped.is_playlist { "s" } else { "" };
+        let mut bm = ButtonMaker::new();
+        for q in MP3_BITRATES {
+            let br = q.to_string();
+            bm.data_button(
+                tpl.render("ytdl.mp3_button", &[("bitrate", &br)]),
+                format!("yq:x:{sid}:ba/b-mp3-{q}"),
+                ButtonPosition::Body,
+            );
+        }
+        bm.data_button(
+            tpl.get("buttons.back"),
+            format!("yq:bk:{sid}"),
+            ButtonPosition::Footer,
+        );
+        bm.data_button(
+            tpl.get("buttons.cancel"),
+            format!("yq:cx:{sid}"),
+            ButtonPosition::Footer,
+        );
+        let msg = tpl.render(
+            "ytdl.choose_mp3",
+            &[("plural", plural), ("timeout", &session.remaining_text())],
+        );
+        (msg, bm.build_menu(3, 8, 8))
+    }
+
+    fn build_audio_format_menu(sid: &str, session: &YtdlSession) -> (String, ReplyMarkup) {
+        let tpl = ui();
+        let plural = if session.grouped.is_playlist { "s" } else { "" };
+        let mut bm = ButtonMaker::new();
+        for fmt in AUDIO_FORMATS {
+            bm.data_button(fmt, format!("yq:aq:{sid}:{fmt}"), ButtonPosition::Body);
+        }
+        bm.data_button(
+            tpl.get("buttons.back"),
+            format!("yq:bk:{sid}"),
+            ButtonPosition::Footer,
+        );
+        bm.data_button(
+            tpl.get("buttons.cancel"),
+            format!("yq:cx:{sid}"),
+            ButtonPosition::Footer,
+        );
+        let msg = tpl.render(
+            "ytdl.choose_audio_format",
+            &[("plural", plural), ("timeout", &session.remaining_text())],
+        );
+        (msg, bm.build_menu(3, 8, 8))
+    }
+
+    fn build_audio_quality_menu(
+        sid: &str,
+        session: &YtdlSession,
+        fmt: &str,
+    ) -> (String, ReplyMarkup) {
+        let tpl = ui();
+        let plural = if session.grouped.is_playlist { "s" } else { "" };
+        let mut bm = ButtonMaker::new();
+        for q in 0..=10u8 {
+            bm.data_button(
+                q.to_string(),
+                format!("yq:x:{sid}:ba/b-{fmt}-{q}"),
+                ButtonPosition::Body,
+            );
+        }
+        bm.data_button(
+            tpl.get("buttons.back"),
+            format!("yq:au:{sid}"),
+            ButtonPosition::Footer,
+        );
+        bm.data_button(
+            tpl.get("buttons.cancel"),
+            format!("yq:cx:{sid}"),
+            ButtonPosition::Footer,
+        );
+        let msg = tpl.render(
+            "ytdl.choose_audio_quality",
+            &[
+                ("plural", plural),
+                ("format", fmt),
+                ("timeout", &session.remaining_text()),
+            ],
+        );
+        (msg, bm.build_menu(5, 8, 8))
+    }
+
+    /// Handle `/ytdl <url>` (aliases `/yt`, `/y`) — reads URL from args or replied-to message.
+    pub async fn handle_command(
+        self: Arc<Self>,
+        client: Client,
+        message: GrMessage,
+        raw_args: &str,
+        cmd_suffix: &str,
+    ) {
+        let tpl = ui();
+        let mut url = raw_args.trim().to_owned();
+        if url.is_empty()
+            && let Ok(Some(replied)) = message.get_reply().await
+            && let Some(first_line) = replied.text().lines().next()
+        {
+            url = first_line.trim().to_owned();
+        }
+        if url.is_empty() {
+            help_ui::send_command_help(&message, "ytdl", cmd_suffix).await;
+            return;
+        }
+        if let Err(err) = validate_media_url(&url) {
+            let safe_err = escape_html(&err.to_string());
+            let _ = message.reply(html_message(&safe_err)).await;
+            return;
+        }
+
+        let extracted = match extract_any(&self.rdlp, &url).await {
+            Ok(ex) => ex,
+            Err(err) => {
+                let err_s = escape_html(&err.to_string());
+                let text = tpl.render("common.error_prefix", &[("error", &err_s)]);
+                let _ = message.reply(html_message(&text)).await;
+                return;
+            }
+        };
+
+        let has_ffmpeg = self.rdlp.ffmpeg().is_some();
+        let grouped = group_formats_from_extracted(&extracted, has_ffmpeg);
+        let group_keys: Vec<String> = grouped.groups.keys().cloned().collect();
+        let sid = self.alloc_id();
+        let notify = Arc::new(Notify::new());
+        let owner_user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
+        let chat_id = message.peer_id().bot_api_dialog_id().unwrap_or(0);
+        let cmd_mid = message.id();
+
+        let (menu_text, menu_markup) = {
+            let mut map = self.sessions.lock().await;
+            if map.len() >= MAX_SESSIONS
+                && let Some(oldest) = map.keys().next().cloned()
+            {
+                map.remove(&oldest);
+            }
+            let session = YtdlSession {
+                owner_user_id,
+                cmd_mid,
+                chat_id,
+                extracted: Arc::new(extracted),
+                grouped: Arc::new(grouped),
+                group_keys,
+                started_at: Instant::now(),
+                picked: Arc::clone(&notify),
+                selected: None,
+                cancelled: false,
+            };
+            let menu = Self::build_main_menu(&sid, &session);
+            map.insert(sid.clone(), session);
+            menu
+        };
+
+        let Ok(selector_msg) = message
+            .reply(html_message(&menu_text).reply_markup(menu_markup))
+            .await
+        else {
+            self.sessions.lock().await.remove(&sid);
+            return;
+        };
+
+        // Wait up to 120 seconds matching Python's YtSelection._event_handler.
+        if timeout(SELECTION_TIMEOUT, notify.notified()).await.is_err() {
+            self.sessions.lock().await.remove(&sid);
+            let _ = selector_msg
+                .edit(html_message(tpl.get("ytdl.timed_out")))
+                .await;
+            return;
+        }
+
+        let Some(session) = self.sessions.lock().await.remove(&sid) else {
+            return;
+        };
+
+        if session.cancelled {
+            let _ = selector_msg
+                .edit(html_message(tpl.get("ytdl.cancelled")))
+                .await;
+            return;
+        }
+
+        let Some(qual) = session.selected.clone() else {
+            return;
+        };
+
+        // Match Python: delete the selector message once a format is chosen.
+        let _ = selector_msg.delete().await;
+
+        let Ok(Some(peer_ref)) = message.peer_ref().await else {
+            let _ = message.reply(tpl.get("common.unknown_peer")).await;
+            return;
+        };
+
+        self.run_selected(client, peer_ref, message, session, qual)
+            .await;
+    }
+
+    /// Handle `yq:*` callback queries for Python-parity `YtSelection` menus.
+    pub async fn handle_callback(&self, query: &CallbackQuery, parts: &[&str]) {
+        let tpl = ui();
+        let op = parts.get(1).copied().unwrap_or("");
+        let sid = parts.get(2).copied().unwrap_or("");
+        let clicker = query.sender_id().bot_api_dialog_id();
+
+        enum Decision {
+            Expired,
+            Forbidden,
+            Edit(String, ReplyMarkup),
+            Done(&'static str),
+        }
+
+        let decision = {
+            let mut map = self.sessions.lock().await;
+            match map.get_mut(sid) {
+                None => Decision::Expired,
+                Some(session) => {
+                    if let (Some(owner), Some(c)) = (session.owner_user_id, clicker)
+                        && owner != c
+                    {
+                        Decision::Forbidden
+                    } else {
+                        match op {
+                            "bk" => {
+                                let (t, m) = Self::build_main_menu(sid, session);
+                                Decision::Edit(t, m)
+                            }
+                            "d" => {
+                                let g_idx = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+                                match Self::build_bitrate_menu(sid, session, g_idx) {
+                                    Some((t, m)) => Decision::Edit(t, m),
+                                    None => Decision::Expired,
+                                }
+                            }
+                            "mp3" => {
+                                let (t, m) = Self::build_mp3_menu(sid, session);
+                                Decision::Edit(t, m)
+                            }
+                            "au" => {
+                                let (t, m) = Self::build_audio_format_menu(sid, session);
+                                Decision::Edit(t, m)
+                            }
+                            "aq" => {
+                                let fmt = parts.get(3).copied().unwrap_or("mp3");
+                                let (t, m) = Self::build_audio_quality_menu(sid, session, fmt);
+                                Decision::Edit(t, m)
+                            }
+                            "cx" => {
+                                session.cancelled = true;
+                                session.picked.notify_one();
+                                Decision::Done("ytdl.toast_cancelled")
+                            }
+                            "s" => {
+                                let g_idx = parts.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+                                let v_idx = parts.get(4).and_then(|s| s.parse().ok()).unwrap_or(0);
+                                let sel = session
+                                    .group_keys
+                                    .get(g_idx)
+                                    .and_then(|k| session.grouped.groups.get(k))
+                                    .and_then(|vs| vs.get(v_idx))
+                                    .map(|v| v.selector.clone());
+                                if let Some(s) = sel {
+                                    session.selected = Some(s);
+                                    session.picked.notify_one();
+                                    Decision::Done("ytdl.toast_starting")
+                                } else {
+                                    Decision::Expired
+                                }
+                            }
+                            "pl" => {
+                                let key = parts.get(3).copied().unwrap_or("");
+                                if let Some(s) = session.grouped.playlist_selectors.get(key) {
+                                    session.selected = Some(s.clone());
+                                    session.picked.notify_one();
+                                    Decision::Done("ytdl.toast_starting_playlist")
+                                } else {
+                                    Decision::Expired
+                                }
+                            }
+                            "x" => {
+                                let qual = parts.get(3).copied().unwrap_or("ba/b");
+                                session.selected = Some(qual.to_owned());
+                                session.picked.notify_one();
+                                Decision::Done("ytdl.toast_starting_audio")
+                            }
+                            "bv" => {
+                                session.selected = Some("bv*+ba/b".to_owned());
+                                session.picked.notify_one();
+                                Decision::Done("ytdl.toast_starting_best_video")
+                            }
+                            "ba" => {
+                                session.selected = Some("ba/b".to_owned());
+                                session.picked.notify_one();
+                                Decision::Done("ytdl.toast_starting_best_audio")
+                            }
+                            _ => Decision::Done(""),
+                        }
+                    }
+                }
+            }
+        };
+
+        match decision {
+            Decision::Expired => {
+                let _ = query
+                    .answer()
+                    .text(tpl.get("ytdl.toast_expired"))
+                    .send()
+                    .await;
+            }
+            Decision::Forbidden => {
+                let _ = query
+                    .answer()
+                    .alert(tpl.get("ytdl.toast_forbidden"))
+                    .send()
+                    .await;
+            }
+            Decision::Done(toast_key) => {
+                if toast_key.is_empty() {
+                    let _ = query.answer().send().await;
+                } else {
+                    let _ = query.answer().text(tpl.get(toast_key)).send().await;
+                }
+            }
+            Decision::Edit(text, markup) => {
+                let _ = query.answer().send().await;
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+        }
+    }
+
+    async fn run_selected(
+        self: &Arc<Self>,
+        client: Client,
+        peer_ref: grammers_session::types::PeerRef,
+        cmd_msg: GrMessage,
+        session: YtdlSession,
+        qual: String,
+    ) {
+        let tpl = ui();
+        let info = match session.extracted.as_ref() {
+            Extracted::Video(i) => i.clone(),
+            Extracted::Playlist(pl) => match pl.entries.first() {
+                Some(first) => first.clone(),
+                None => {
+                    let _ = cmd_msg.reply(tpl.get("ytdl.playlist_empty")).await;
+                    return;
+                }
+            },
+        };
+
+        let gid = self.status_ui.tasks.next_gid();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let title = session.grouped.title.clone();
+        let out_dir = PathBuf::from(DOWNLOAD_ROOT).join(&gid);
+        let mid = session.cmd_mid;
+        let chat_id = session.chat_id;
+
+        let initial_status = if self.queues.has_download_limit() {
+            TaskStatus::QueueDl
+        } else {
+            TaskStatus::Download
+        };
+
+        let task_rec = TaskRecord::new(
+            gid.clone(),
+            mid,
+            chat_id,
+            session.owner_user_id,
+            title.clone(),
+            "rdlp",
+            initial_status,
+            Arc::clone(&cancelled),
+        );
+        let force_dl = Arc::clone(&task_rec.force_dl);
+        let force_dl_notify = Arc::clone(&task_rec.force_dl_notify);
+        let force_up = Arc::clone(&task_rec.force_up);
+        let force_up_notify = Arc::clone(&task_rec.force_up_notify);
+
+        self.status_ui.tasks.register(task_rec).await;
+
+        let effective_settings = self
+            .settings_store
+            .effective_for_user(session.owner_user_id)
+            .await;
+        let incomplete_notifier = self.settings_store.incomplete_notifier().await;
+        let task_db_key = task_message_link(chat_id, mid);
+        if incomplete_notifier
+            && let Some(db) = &self.db
+            && let Some(link) = &task_db_key
+        {
+            let tag = match session.owner_user_id {
+                Some(uid) => format!("<a href='tg://user?id={uid}'>User {uid}</a>"),
+                None => "User".to_owned(),
+            };
+            if let Err(err) = db.add_incomplete_task(chat_id, link, &tag).await {
+                warn!(error = %err, "failed to record incomplete task in MongoDB");
+            }
+        }
+
+        self.status_ui
+            .send_or_replace_status(chat_id, false, &cmd_msg)
+            .await;
+
+        let dl_permits = match self
+            .queues
+            .acquire_download(&cancelled, &force_dl, &force_dl_notify)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                    .await;
+                return;
+            }
+        };
+        if initial_status == TaskStatus::QueueDl {
+            self.status_ui
+                .tasks
+                .set_status(mid, TaskStatus::Download, false)
+                .await;
+            self.status_ui.update_status(chat_id, true).await;
+        }
+
+        let tasks_ref = Arc::clone(&self.status_ui.tasks);
+        let status_ui_dl = Arc::clone(&self.status_ui);
+        let cb_cancelled = Arc::clone(&cancelled);
+        let rt_handle = tokio::runtime::Handle::current();
+        let cb = mltb_downloader::rdlp::progress_callback(move |p| {
+            if cb_cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            let tasks = Arc::clone(&tasks_ref);
+            let status_ui = Arc::clone(&status_ui_dl);
+            let done = p.downloaded;
+            let total = p.total;
+            let speed = p.speed;
+            let eta = p.eta;
+            rt_handle.spawn(async move {
+                tasks.update_progress(mid, done, total, speed, eta).await;
+                status_ui.update_status(chat_id, false).await;
+            });
+        });
+
+        info!(gid = %gid, qual = %qual, title = %title, "starting rdlp download");
+        let (dl_tx, dl_rx) = tokio::sync::oneshot::channel();
+        let dl_client = self.rdlp.clone();
+        let dl_qual = qual.clone();
+        let dl_out = out_dir.clone();
+        let dl_cancelled = Arc::clone(&cancelled);
+        let stopped_msg = tpl.get("ytdl.stopped_by_user").to_owned();
+        let spawned = std::thread::Builder::new()
+            .name(format!("rdlp-{gid}"))
+            .spawn(move || {
+                let res = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| BotError::Download(format!("runtime init failed: {e}")))
+                    .and_then(|rt| {
+                        rt.block_on(async move {
+                            let cancel_fut = async move {
+                                let mut tick =
+                                    tokio::time::interval(std::time::Duration::from_millis(200));
+                                loop {
+                                    if dl_cancelled.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    tick.tick().await;
+                                }
+                            };
+                            tokio::select! {
+                                r = download_format(
+                                    &dl_client,
+                                    &info,
+                                    &dl_qual,
+                                    &dl_out,
+                                    Some(cb),
+                                ) => r,
+                                () = cancel_fut => Err(BotError::Download(stopped_msg)),
+                            }
+                        })
+                    });
+                let _ = dl_tx.send(res);
+            });
+
+        let downloaded = match spawned {
+            Err(err) => {
+                self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                    .await;
+                return;
+            }
+            Ok(_) => match dl_rx.await {
+                Ok(Ok(done)) => done,
+                Ok(Err(err)) => {
+                    self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                        .await;
+                    return;
+                }
+                Err(_) => {
+                    self.finish_error(
+                        &cmd_msg,
+                        mid,
+                        chat_id,
+                        &out_dir,
+                        tpl.get("ytdl.worker_exited"),
+                    )
+                    .await;
+                    return;
+                }
+            },
+        };
+
+        drop(dl_permits);
+
+        if cancelled.load(Ordering::Relaxed) {
+            self.finish_error(
+                &cmd_msg,
+                mid,
+                chat_id,
+                &out_dir,
+                tpl.get("ytdl.stopped_by_user"),
+            )
+            .await;
+            return;
+        }
+
+        if !is_extension_allowed(
+            &downloaded.path,
+            &effective_settings.included_extensions,
+            &effective_settings.excluded_extensions,
+        ) {
+            let ext = downloaded
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("unknown");
+            self.finish_error(
+                &cmd_msg,
+                mid,
+                chat_id,
+                &out_dir,
+                &format!("blocked by extension filter: .{ext}"),
+            )
+            .await;
+            return;
+        }
+
+        let display_title = apply_prefix(
+            &apply_name_substitute(&title, &effective_settings.name_substitute),
+            &effective_settings.leech_filename_prefix,
+        );
+        let parts = match split_file_if_needed(
+            &downloaded.path,
+            &out_dir,
+            effective_settings.leech_split_size,
+            effective_settings.equal_splits,
+            effective_settings.split_ext_suffix,
+        )
+        .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                    .await;
+                return;
+            }
+        };
+
+        let target_peer = if effective_settings.leech_dump_chat != 0 {
+            match self
+                .known_peers
+                .read()
+                .await
+                .get(&effective_settings.leech_dump_chat)
+                .copied()
+            {
+                Some(p) => p,
+                None => {
+                    warn!(
+                        dump_chat = effective_settings.leech_dump_chat,
+                        "LEECH_DUMP_CHAT peer not seen yet in this session; sending to current chat"
+                    );
+                    peer_ref
+                }
+            }
+        } else {
+            peer_ref
+        };
+
+        if self.queues.has_upload_limit() {
+            self.status_ui
+                .tasks
+                .set_status(mid, TaskStatus::QueueUp, true)
+                .await;
+            self.status_ui.update_status(chat_id, true).await;
+        }
+
+        let _up_permits = match self
+            .queues
+            .acquire_upload(&cancelled, &force_up, &force_up_notify)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                    .await;
+                return;
+            }
+        };
+
+        // Transition to Upload inside the shared /status dashboard.
+        self.status_ui
+            .tasks
+            .set_status(mid, TaskStatus::Upload, true)
+            .await;
+        self.status_ui.tasks.set_tool(mid, "grammers").await;
+        self.status_ui
+            .tasks
+            .update_progress(mid, 0, Some(downloaded.file_size), 0.0, None)
+            .await;
+        self.status_ui.update_status(chat_id, true).await;
+
+        let total_parts = parts.len();
+        let mut uploaded_bytes = 0u64;
+        let mut upload_err: Option<String> = None;
+        for (idx, part_path) in parts.iter().enumerate() {
+            let part_base = part_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "media.bin".to_owned());
+            let final_name = apply_prefix(
+                &apply_name_substitute(&part_base, &effective_settings.name_substitute),
+                &effective_settings.leech_filename_prefix,
+            );
+            let part_size = tokio::fs::metadata(part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(downloaded.file_size);
+            let size_str = format_bytes(part_size);
+            let part_label = if total_parts > 1 {
+                format!("{display_title} ({}/{total_parts})", idx + 1)
+            } else {
+                display_title.clone()
+            };
+            let caption = tpl.render(
+                "ytdl.upload_caption",
+                &[
+                    ("title", &part_label),
+                    ("size", &size_str),
+                    ("format", &qual),
+                ],
+            );
+            let up_tasks = Arc::clone(&self.status_ui.tasks);
+            let up_status_ui = Arc::clone(&self.status_ui);
+            let up_cancelled = Arc::clone(&cancelled);
+            let opts = UploadOptions {
+                as_document: effective_settings.as_document,
+                file_name: Some(final_name),
+            };
+            match upload_file_with_progress(
+                &client,
+                target_peer,
+                part_path,
+                &caption,
+                opts,
+                up_cancelled,
+                Arc::clone(&self.secrets),
+                move |p| {
+                    let tasks = Arc::clone(&up_tasks);
+                    let status_ui = Arc::clone(&up_status_ui);
+                    async move {
+                        tasks
+                            .update_progress(
+                                mid,
+                                p.uploaded,
+                                Some(p.total),
+                                p.speed_bps,
+                                p.eta_secs,
+                            )
+                            .await;
+                        status_ui.update_status(chat_id, false).await;
+                    }
+                },
+            )
+            .await
+            {
+                Ok(n) => uploaded_bytes = uploaded_bytes.saturating_add(n),
+                Err(err) => {
+                    upload_err = Some(redact_error(&err, &self.secrets));
+                    break;
+                }
+            }
+        }
+
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        self.status_ui.tasks.remove(mid).await;
+        if incomplete_notifier
+            && let Some(db) = &self.db
+            && let Some(link) = &task_db_key
+        {
+            let _ = db.rm_complete_task(link).await;
+        }
+
+        match upload_err {
+            None => {
+                let final_size = format_bytes(uploaded_bytes);
+                let safe_title = escape_html(&display_title);
+                let safe_qual = escape_html(&qual);
+                let text = tpl.render(
+                    "ytdl.done",
+                    &[
+                        ("title", &safe_title),
+                        ("size", &final_size),
+                        ("format", &safe_qual),
+                    ],
+                );
+                let _ = cmd_msg.reply(html_message(&text)).await;
+            }
+            Some(clean) => {
+                let safe_err = escape_html(&clean);
+                let text = tpl.render("common.error_prefix", &[("error", &safe_err)]);
+                let _ = cmd_msg.reply(html_message(&text)).await;
+            }
+        }
+        self.status_ui.cleanup_if_empty(chat_id).await;
+        self.status_ui.update_status(chat_id, true).await;
+    }
+
+    async fn finish_error(
+        &self,
+        cmd_msg: &GrMessage,
+        mid: i32,
+        chat_id: i64,
+        out_dir: &PathBuf,
+        err: &str,
+    ) {
+        let _ = tokio::fs::remove_dir_all(out_dir).await;
+        self.status_ui.tasks.remove(mid).await;
+        if self.settings_store.incomplete_notifier().await
+            && let Some(db) = &self.db
+            && let Some(link) = task_message_link(chat_id, mid)
+        {
+            let _ = db.rm_complete_task(&link).await;
+        }
+        let safe_err = escape_html(err);
+        let text = ui().render("common.error_prefix", &[("error", &safe_err)]);
+        let _ = cmd_msg.reply(html_message(&text)).await;
+        self.status_ui.cleanup_if_empty(chat_id).await;
+        self.status_ui.update_status(chat_id, true).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_supergroup_task_message_link_only() {
+        assert_eq!(
+            task_message_link(-1_001_234_567_890, 42),
+            Some("https://t.me/c/1234567890/42".to_owned())
+        );
+        assert_eq!(task_message_link(6501090288, 10), None);
+        assert_eq!(task_message_link(-99999, 10), None);
+    }
+}

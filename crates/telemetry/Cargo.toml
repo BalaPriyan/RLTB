@@ -1,0 +1,14 @@
+[package]
+name = "mltb-telemetry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Structured logging and host system telemetry for mltb-rust."
+
+[lints]
+workspace = true
+
+[dependencies]
+tokio.workspace = true
+tracing-subscriber.workspace = true

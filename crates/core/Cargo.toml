@@ -1,0 +1,15 @@
+[package]
+name = "mltb-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared errors, constants, domain types, and traits for mltb-rust."
+
+[lints]
+workspace = true
+
+[dependencies]
+mltb-macros.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

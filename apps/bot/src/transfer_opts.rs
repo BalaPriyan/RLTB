@@ -1,0 +1,425 @@
+//! Zero-dependency transfer options: `NAME_SUBSTITUTE`, `LEECH_FILENAME_PREFIX`,
+//! `INCLUDED_EXTENSIONS` / `EXCLUDED_EXTENSIONS`, streaming file splitting
+//! (`LEECH_SPLIT_SIZE`, `EQUAL_SPLITS`, `SPLIT_EXT_SUFFIX`), and bounded
+//! `QUEUE_ALL` / `QUEUE_DOWNLOAD` / `QUEUE_UPLOAD` semaphores.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use mltb_config::NameSubRule;
+use mltb_core::BotError;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+/// Streaming copy buffer size (1 MiB) so file splitting stays bounded in memory.
+const SPLIT_BUF_BYTES: usize = 1024 * 1024;
+
+/// Runtime transfer configuration copied from [`mltb_config::Config`].
+#[derive(Debug, Clone, Default)]
+pub struct TransferSettings {
+    pub as_document: bool,
+    pub leech_filename_prefix: String,
+    pub leech_dump_chat: i64,
+    pub leech_split_size: u64,
+    pub equal_splits: bool,
+    pub split_ext_suffix: bool,
+    pub excluded_extensions: HashSet<String>,
+    pub included_extensions: HashSet<String>,
+    pub name_substitute: Vec<NameSubRule>,
+}
+
+/// Bounded concurrency semaphores for `QUEUE_ALL`, `QUEUE_DOWNLOAD`, and `QUEUE_UPLOAD`.
+#[derive(Clone, Default)]
+pub struct QueueLimits {
+    all: Option<Arc<Semaphore>>,
+    download: Option<Arc<Semaphore>>,
+    upload: Option<Arc<Semaphore>>,
+}
+
+/// Held permits released automatically when a download or upload phase finishes or drops.
+pub struct PhasePermits {
+    _all: Option<OwnedSemaphorePermit>,
+    _phase: Option<OwnedSemaphorePermit>,
+}
+
+impl QueueLimits {
+    /// Build queue limits (`0` = unlimited for each slot).
+    #[must_use]
+    pub fn new(queue_all: usize, queue_download: usize, queue_upload: usize) -> Self {
+        Self {
+            all: (queue_all > 0).then(|| Arc::new(Semaphore::new(queue_all))),
+            download: (queue_download > 0).then(|| Arc::new(Semaphore::new(queue_download))),
+            upload: (queue_upload > 0).then(|| Arc::new(Semaphore::new(queue_upload))),
+        }
+    }
+
+    /// True if acquiring a download permit may wait on a semaphore.
+    #[must_use]
+    pub fn has_download_limit(&self) -> bool {
+        self.all.is_some() || self.download.is_some()
+    }
+
+    /// True if acquiring an upload permit may wait on a semaphore.
+    #[must_use]
+    pub fn has_upload_limit(&self) -> bool {
+        self.all.is_some() || self.upload.is_some()
+    }
+
+    /// Acquire download permits cooperatively, aborting on `cancelled` or bypassing on `force`.
+    pub async fn acquire_download(
+        &self,
+        cancelled: &Arc<AtomicBool>,
+        force_flag: &Arc<AtomicBool>,
+        force_notify: &Arc<Notify>,
+    ) -> Result<PhasePermits, BotError> {
+        if force_flag.load(Ordering::Relaxed) {
+            return Ok(PhasePermits {
+                _all: None,
+                _phase: None,
+            });
+        }
+        let all = acquire_opt(&self.all, cancelled, force_flag, force_notify).await?;
+        if force_flag.load(Ordering::Relaxed) {
+            return Ok(PhasePermits {
+                _all: all,
+                _phase: None,
+            });
+        }
+        let phase = acquire_opt(&self.download, cancelled, force_flag, force_notify).await?;
+        Ok(PhasePermits {
+            _all: all,
+            _phase: phase,
+        })
+    }
+
+    /// Acquire upload permits cooperatively, aborting on `cancelled` or bypassing on `force`.
+    pub async fn acquire_upload(
+        &self,
+        cancelled: &Arc<AtomicBool>,
+        force_flag: &Arc<AtomicBool>,
+        force_notify: &Arc<Notify>,
+    ) -> Result<PhasePermits, BotError> {
+        if force_flag.load(Ordering::Relaxed) {
+            return Ok(PhasePermits {
+                _all: None,
+                _phase: None,
+            });
+        }
+        let all = acquire_opt(&self.all, cancelled, force_flag, force_notify).await?;
+        if force_flag.load(Ordering::Relaxed) {
+            return Ok(PhasePermits {
+                _all: all,
+                _phase: None,
+            });
+        }
+        let phase = acquire_opt(&self.upload, cancelled, force_flag, force_notify).await?;
+        Ok(PhasePermits {
+            _all: all,
+            _phase: phase,
+        })
+    }
+}
+
+async fn acquire_opt(
+    sem: &Option<Arc<Semaphore>>,
+    cancelled: &Arc<AtomicBool>,
+    force_flag: &Arc<AtomicBool>,
+    force_notify: &Arc<Notify>,
+) -> Result<Option<OwnedSemaphorePermit>, BotError> {
+    let Some(s) = sem else {
+        return Ok(None);
+    };
+    if force_flag.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let cancel_fut = async {
+        let mut tick = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            tick.tick().await;
+        }
+    };
+    tokio::select! {
+        permit = Arc::clone(s).acquire_owned() => {
+            permit.map(Some).map_err(|_| BotError::Download("queue semaphore closed".into()))
+        }
+        () = force_notify.notified() => Ok(None),
+        () = cancel_fut => Err(BotError::Download("Stopped by User!".into())),
+    }
+}
+
+/// Replace occurrences of `find` in `input` case-insensitively (literal, no regex crate).
+fn replace_ascii_case_insensitive(input: &str, find: &str, replace: &str) -> String {
+    if find.is_empty() {
+        return input.to_owned();
+    }
+    let hay = input.to_ascii_lowercase();
+    let needle = find.to_ascii_lowercase();
+    if hay.len() != input.len() {
+        // Fallback for non-ASCII case folding: preserve original safely with exact match.
+        return input.replace(find, replace);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut start = 0usize;
+    while let Some(rel) = hay[start..].find(&needle) {
+        let abs = start + rel;
+        out.push_str(&input[start..abs]);
+        out.push_str(replace);
+        start = abs + needle.len();
+    }
+    out.push_str(&input[start..]);
+    out
+}
+
+/// Apply `NAME_SUBSTITUTE` rules sequentially to `name`.
+#[must_use]
+pub fn apply_name_substitute(name: &str, rules: &[NameSubRule]) -> String {
+    let mut out = name.to_owned();
+    for rule in rules {
+        out = if rule.case_sensitive {
+            out.replace(&rule.find, &rule.replace)
+        } else {
+            replace_ascii_case_insensitive(&out, &rule.find, &rule.replace)
+        };
+    }
+    out.trim().to_owned()
+}
+
+/// Prepend `LEECH_FILENAME_PREFIX` when non-empty (preserves intentional trailing spaces).
+#[must_use]
+pub fn apply_prefix(name: &str, prefix: &str) -> String {
+    if prefix.trim().is_empty() {
+        name.to_owned()
+    } else {
+        format!("{prefix}{name}")
+    }
+}
+
+/// Return whether `path`'s extension is allowed under `INCLUDED_EXTENSIONS` / `EXCLUDED_EXTENSIONS`.
+#[must_use]
+pub fn is_extension_allowed(
+    path: &Path,
+    included: &HashSet<String>,
+    excluded: &HashSet<String>,
+) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if !excluded.is_empty() && excluded.contains(&ext) {
+        return false;
+    }
+    if !included.is_empty() && !included.contains(&ext) {
+        return false;
+    }
+    true
+}
+
+/// Compute part sizes for splitting `total_bytes` given `max_part` and `equal_splits`.
+#[must_use]
+pub fn plan_split_sizes(total_bytes: u64, max_part: u64, equal_splits: bool) -> Vec<u64> {
+    if max_part == 0 || total_bytes <= max_part {
+        return vec![total_bytes];
+    }
+    if equal_splits {
+        let count = total_bytes.div_ceil(max_part);
+        let base = total_bytes / count;
+        let rem = total_bytes % count;
+        (0..count).map(|i| base + u64::from(i < rem)).collect()
+    } else {
+        let mut remaining = total_bytes;
+        let mut parts = Vec::new();
+        while remaining > 0 {
+            let take = remaining.min(max_part);
+            parts.push(take);
+            remaining -= take;
+        }
+        parts
+    }
+}
+
+/// Build split part filename matching `SPLIT_EXT_SUFFIX`.
+#[must_use]
+pub fn split_part_name(file_name: &str, part_num: usize, ext_suffix: bool) -> String {
+    if ext_suffix {
+        format!("{file_name}.{part_num:03}")
+    } else if let Some((stem, ext)) = file_name.rsplit_once('.') {
+        format!("{stem}.part{part_num:03}.{ext}")
+    } else {
+        format!("{file_name}.part{part_num:03}")
+    }
+}
+
+/// Stream-split `path` into `out_dir` if its size exceeds `max_part_bytes` (`0` = disabled).
+///
+/// Returns `[path]` unchanged when splitting is not needed.
+pub async fn split_file_if_needed(
+    path: &Path,
+    out_dir: &Path,
+    max_part_bytes: u64,
+    equal_splits: bool,
+    ext_suffix: bool,
+) -> Result<Vec<PathBuf>, BotError> {
+    if max_part_bytes == 0 {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| BotError::Upload(format!("cannot stat file for split: {e}")))?;
+    let total = meta.len();
+    if total <= max_part_bytes {
+        return Ok(vec![path.to_path_buf()]);
+    }
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".to_owned());
+    let plan = plan_split_sizes(total, max_part_bytes, equal_splits);
+    let mut src = File::open(path)
+        .await
+        .map_err(|e| BotError::Upload(format!("cannot open file for split: {e}")))?;
+    let mut buf = vec![0u8; SPLIT_BUF_BYTES];
+    let mut outputs = Vec::with_capacity(plan.len());
+
+    for (idx, part_len) in plan.into_iter().enumerate() {
+        let part_path = out_dir.join(split_part_name(&file_name, idx + 1, ext_suffix));
+        let mut dst = File::create(&part_path)
+            .await
+            .map_err(|e| BotError::Upload(format!("cannot create split part: {e}")))?;
+        let mut left = part_len;
+        while left > 0 {
+            let want = buf.len().min(left as usize);
+            let n = src
+                .read(&mut buf[..want])
+                .await
+                .map_err(|e| BotError::Upload(format!("read error while splitting: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])
+                .await
+                .map_err(|e| BotError::Upload(format!("write error while splitting: {e}")))?;
+            left -= n as u64;
+        }
+        dst.flush()
+            .await
+            .map_err(|e| BotError::Upload(format!("flush error while splitting: {e}")))?;
+        outputs.push(part_path);
+    }
+
+    Ok(outputs)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_substitution_and_prefix() {
+        let rules = vec![
+            NameSubRule {
+                find: "Script".into(),
+                replace: "Code".into(),
+                case_sensitive: true,
+            },
+            NameSubRule {
+                find: "mirror".into(),
+                replace: "leech".into(),
+                case_sensitive: false,
+            },
+        ];
+        assert_eq!(
+            apply_name_substitute("Script MIRROR script.mp4", &rules),
+            "Code leech script.mp4"
+        );
+        assert_eq!(apply_prefix("video.mp4", "[BOT] "), "[BOT] video.mp4");
+        assert_eq!(apply_prefix("video.mp4", ""), "video.mp4");
+    }
+
+    #[test]
+    fn extension_filtering_rules() {
+        let inc: HashSet<String> = ["mp4", "mkv"].into_iter().map(str::to_owned).collect();
+        let exc: HashSet<String> = ["nfo", "txt"].into_iter().map(str::to_owned).collect();
+        assert!(is_extension_allowed(Path::new("a.MP4"), &inc, &exc));
+        assert!(!is_extension_allowed(Path::new("a.avi"), &inc, &exc));
+        assert!(!is_extension_allowed(
+            Path::new("a.nfo"),
+            &HashSet::new(),
+            &exc
+        ));
+    }
+
+    #[test]
+    fn split_plan_and_naming() {
+        assert_eq!(plan_split_sizes(10, 4, false), vec![4, 4, 2]);
+        assert_eq!(plan_split_sizes(10, 4, true), vec![4, 3, 3]);
+        assert_eq!(split_part_name("movie.mkv", 1, true), "movie.mkv.001");
+        assert_eq!(split_part_name("movie.mkv", 1, false), "movie.part001.mkv");
+        assert_eq!(split_part_name("README", 2, false), "README.part002");
+    }
+
+    #[tokio::test]
+    async fn splits_file_on_disk_and_preserves_bytes() {
+        let dir = std::env::temp_dir().join(format!("mltb_split_test_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = dir.join("sample.bin");
+        let payload: Vec<u8> = (0u8..100).collect();
+        tokio::fs::write(&src, &payload).await.unwrap();
+
+        let parts = split_file_if_needed(&src, &dir, 40, true, true)
+            .await
+            .unwrap();
+        assert_eq!(parts.len(), 3);
+        let mut combined = Vec::new();
+        for p in &parts {
+            combined.extend(tokio::fs::read(p).await.unwrap());
+        }
+        assert_eq!(combined, payload);
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn queue_limit_blocks_until_released_or_cancelled() {
+        let q = QueueLimits::new(0, 1, 0);
+        let c = Arc::new(AtomicBool::new(false));
+        let f = Arc::new(AtomicBool::new(false));
+        let n = Arc::new(Notify::new());
+        let p1 = q.acquire_download(&c, &f, &n).await.unwrap();
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let fl = Arc::clone(&cancel_flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            fl.store(true, Ordering::Relaxed);
+        });
+        assert!(q.acquire_download(&cancel_flag, &f, &n).await.is_err());
+
+        let force_flag = Arc::new(AtomicBool::new(false));
+        let force_notify = Arc::new(Notify::new());
+        let fn2 = Arc::clone(&force_notify);
+        let ff2 = Arc::clone(&force_flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            ff2.store(true, Ordering::Relaxed);
+            fn2.notify_waiters();
+        });
+        assert!(
+            q.acquire_download(&c, &force_flag, &force_notify)
+                .await
+                .is_ok()
+        );
+
+        drop(p1);
+        assert!(q.acquire_download(&c, &f, &n).await.is_ok());
+    }
+}

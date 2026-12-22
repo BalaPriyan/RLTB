@@ -1,0 +1,1491 @@
+//! Live `/bsetting` (`/bs`), `/usetting` (`/us`), and `/users` backed by MongoDB
+//! (`settings.config` and `users` via `$replaceRoot`) with in-memory fallback.
+//!
+//! Secrets (`BOT_TOKEN`, `TELEGRAM_HASH`, `DATABASE_URL`) are never exposed,
+//! stored, or editable through `/bsetting`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use grammers_client::Client;
+use grammers_client::media::Media;
+use grammers_client::message::{Message as GrMessage, ReplyMarkup};
+use grammers_client::update::CallbackQuery;
+use mltb_config::environment::{NameSubRule, parse_extensions, parse_name_substitutions};
+use mltb_core::escape_html;
+use mltb_database::{
+    MongoDatabase,
+    bson::{Document, doc},
+    repositories::settings::private_file_path_from_db_key,
+};
+use mltb_security::{AccessPolicy, redact_error};
+use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
+use tokio::sync::{Mutex, RwLock};
+use tracing::warn;
+
+use crate::access_store::AccessStore;
+use crate::status_ui::StatusUi;
+use crate::transfer_opts::TransferSettings;
+
+const INPUT_TIMEOUT: Duration = Duration::from_secs(60);
+const BOT_VARS_PER_PAGE: usize = 10;
+const MAX_PRIVATE_FILE_BYTES: usize = 5 * 1024 * 1024;
+const PRIVATE_FILES_DIR: &str = "private_files";
+
+/// Ordered list of editable non-secret config keys matching Python's `bot_settings.py` pagination.
+const BOT_VAR_KEYS: &[&str] = &[
+    "STATUS_UPDATE_INTERVAL",
+    "STATUS_LIMIT",
+    "AS_DOCUMENT",
+    "EQUAL_SPLITS",
+    "SPLIT_EXT_SUFFIX",
+    "INCOMPLETE_TASK_NOTIFIER",
+    "LEECH_FILENAME_PREFIX",
+    "LEECH_DUMP_CHAT",
+    "LEECH_SPLIT_SIZE",
+    "EXCLUDED_EXTENSIONS",
+    "INCLUDED_EXTENSIONS",
+    "NAME_SUBSTITUTE",
+    "QUEUE_ALL",
+    "QUEUE_DOWNLOAD",
+    "QUEUE_UPLOAD",
+    "RSS_DELAY",
+    "RSS_CHAT",
+];
+
+fn is_bool_bot_var(key: &str) -> bool {
+    matches!(
+        key,
+        "AS_DOCUMENT" | "EQUAL_SPLITS" | "SPLIT_EXT_SUFFIX" | "INCOMPLETE_TASK_NOTIFIER"
+    )
+}
+
+/// Validate a private filename before saving locally or inside MongoDB `settings.files`.
+#[must_use]
+pub fn sanitize_private_filename(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > 120
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".env" | "access.json" | ".restartmsg" | "log.txt"
+    ) || lower.ends_with(".session")
+        || lower.ends_with(".session-wal")
+        || lower.ends_with(".session-shm")
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+/// Non-secret bot-wide runtime settings editable via `/bsetting` (`/bs`).
+#[derive(Debug, Clone)]
+pub struct RuntimeSettings {
+    pub status_update_interval: u64,
+    pub status_limit: usize,
+    pub as_document: bool,
+    pub leech_filename_prefix: String,
+    pub leech_dump_chat: i64,
+    pub leech_split_size: u64,
+    pub equal_splits: bool,
+    pub split_ext_suffix: bool,
+    pub excluded_extensions: String,
+    pub included_extensions: String,
+    pub name_substitute: String,
+    pub queue_all: usize,
+    pub queue_download: usize,
+    pub queue_upload: usize,
+    pub incomplete_task_notifier: bool,
+    pub rss_delay: u64,
+    pub rss_chat: i64,
+}
+
+impl RuntimeSettings {
+    /// Convert current bot-wide transfer settings into [`TransferSettings`].
+    #[must_use]
+    pub fn to_transfer_settings(&self) -> TransferSettings {
+        TransferSettings {
+            as_document: self.as_document,
+            leech_filename_prefix: self.leech_filename_prefix.clone(),
+            leech_dump_chat: self.leech_dump_chat,
+            leech_split_size: self.leech_split_size,
+            equal_splits: self.equal_splits,
+            split_ext_suffix: self.split_ext_suffix,
+            excluded_extensions: parse_extensions(&self.excluded_extensions),
+            included_extensions: parse_extensions(&self.included_extensions),
+            name_substitute: parse_name_substitutions(&self.name_substitute),
+        }
+    }
+
+    /// Encode all editable settings as a non-secret MongoDB `settings.config` document.
+    #[must_use]
+    pub fn to_doc(&self) -> Document {
+        doc! {
+            "STATUS_UPDATE_INTERVAL": i64::try_from(self.status_update_interval).unwrap_or(3),
+            "STATUS_LIMIT": i64::try_from(self.status_limit).unwrap_or(4),
+            "AS_DOCUMENT": self.as_document,
+            "LEECH_FILENAME_PREFIX": &self.leech_filename_prefix,
+            "LEECH_DUMP_CHAT": self.leech_dump_chat,
+            "LEECH_SPLIT_SIZE": i64::try_from(self.leech_split_size).unwrap_or(0),
+            "EQUAL_SPLITS": self.equal_splits,
+            "SPLIT_EXT_SUFFIX": self.split_ext_suffix,
+            "EXCLUDED_EXTENSIONS": &self.excluded_extensions,
+            "INCLUDED_EXTENSIONS": &self.included_extensions,
+            "NAME_SUBSTITUTE": &self.name_substitute,
+            "QUEUE_ALL": i64::try_from(self.queue_all).unwrap_or(0),
+            "QUEUE_DOWNLOAD": i64::try_from(self.queue_download).unwrap_or(0),
+            "QUEUE_UPLOAD": i64::try_from(self.queue_upload).unwrap_or(0),
+            "INCOMPLETE_TASK_NOTIFIER": self.incomplete_task_notifier,
+            "RSS_DELAY": i64::try_from(self.rss_delay).unwrap_or(600),
+            "RSS_CHAT": self.rss_chat,
+        }
+    }
+}
+
+/// Per-user settings overrides stored in MongoDB `users` collection.
+#[derive(Debug, Default, Clone)]
+pub struct UserSettings {
+    pub as_document: Option<bool>,
+    pub equal_splits: Option<bool>,
+    pub split_ext_suffix: Option<bool>,
+    pub media_group: Option<bool>,
+    pub leech_filename_prefix: Option<String>,
+    pub leech_dump_chat: Option<i64>,
+    pub leech_split_size: Option<u64>,
+    pub name_substitute: Option<String>,
+    pub excluded_extensions: Option<String>,
+    pub included_extensions: Option<String>,
+}
+
+impl UserSettings {
+    /// Parse overrides from a MongoDB `users` document.
+    #[must_use]
+    pub fn from_doc(doc: &Document) -> Self {
+        Self {
+            as_document: doc.get_bool("AS_DOCUMENT").ok(),
+            equal_splits: doc.get_bool("EQUAL_SPLITS").ok(),
+            split_ext_suffix: doc.get_bool("SPLIT_EXT_SUFFIX").ok(),
+            media_group: doc.get_bool("MEDIA_GROUP").ok(),
+            leech_filename_prefix: doc.get_str("LEECH_FILENAME_PREFIX").ok().map(str::to_owned),
+            leech_dump_chat: doc.get_i64("LEECH_DUMP_CHAT").ok(),
+            leech_split_size: doc
+                .get_i64("LEECH_SPLIT_SIZE")
+                .ok()
+                .and_then(|v| u64::try_from(v).ok()),
+            name_substitute: doc.get_str("NAME_SUBSTITUTE").ok().map(str::to_owned),
+            excluded_extensions: doc.get_str("EXCLUDED_EXTENSIONS").ok().map(str::to_owned),
+            included_extensions: doc.get_str("INCLUDED_EXTENSIONS").ok().map(str::to_owned),
+        }
+    }
+
+    /// Build a MongoDB `users` document for `$replaceRoot`, preserving `AUTH`/`SUDO`/`thread_ids`.
+    #[must_use]
+    pub fn to_doc(
+        &self,
+        auth: Option<bool>,
+        sudo: Option<bool>,
+        thread_ids: Option<&[i64]>,
+    ) -> Document {
+        let mut d = Document::new();
+        if let Some(v) = auth {
+            d.insert("AUTH", v);
+        }
+        if let Some(v) = sudo {
+            d.insert("SUDO", v);
+        }
+        if let Some(tids) = thread_ids {
+            d.insert(
+                "thread_ids",
+                tids.iter()
+                    .copied()
+                    .map(mltb_database::bson::Bson::Int64)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if let Some(v) = self.as_document {
+            d.insert("AS_DOCUMENT", v);
+        }
+        if let Some(v) = self.equal_splits {
+            d.insert("EQUAL_SPLITS", v);
+        }
+        if let Some(v) = self.split_ext_suffix {
+            d.insert("SPLIT_EXT_SUFFIX", v);
+        }
+        if let Some(v) = self.media_group {
+            d.insert("MEDIA_GROUP", v);
+        }
+        if let Some(ref v) = self.leech_filename_prefix {
+            d.insert("LEECH_FILENAME_PREFIX", v.as_str());
+        }
+        if let Some(v) = self.leech_dump_chat {
+            d.insert("LEECH_DUMP_CHAT", v);
+        }
+        if let Some(v) = self.leech_split_size {
+            d.insert("LEECH_SPLIT_SIZE", i64::try_from(v).unwrap_or(0));
+        }
+        if let Some(ref v) = self.name_substitute {
+            d.insert("NAME_SUBSTITUTE", v.as_str());
+        }
+        if let Some(ref v) = self.excluded_extensions {
+            d.insert("EXCLUDED_EXTENSIONS", v.as_str());
+        }
+        if let Some(ref v) = self.included_extensions {
+            d.insert("INCLUDED_EXTENSIONS", v.as_str());
+        }
+        d
+    }
+
+    /// Count how many user-level customization fields are set.
+    #[must_use]
+    pub fn override_count(&self) -> usize {
+        usize::from(self.as_document.is_some())
+            + usize::from(self.equal_splits.is_some())
+            + usize::from(self.split_ext_suffix.is_some())
+            + usize::from(self.media_group.is_some())
+            + usize::from(self.leech_filename_prefix.is_some())
+            + usize::from(self.leech_dump_chat.is_some())
+            + usize::from(self.leech_split_size.is_some())
+            + usize::from(self.name_substitute.is_some())
+            + usize::from(self.excluded_extensions.is_some())
+            + usize::from(self.included_extensions.is_some())
+    }
+}
+
+/// Merge global `RuntimeSettings` with optional per-user overrides into effective [`TransferSettings`].
+#[must_use]
+pub fn merge_transfer_settings(
+    global: &RuntimeSettings,
+    user: Option<&UserSettings>,
+) -> TransferSettings {
+    let mut base = global.to_transfer_settings();
+    if let Some(u) = user {
+        if let Some(v) = u.as_document {
+            base.as_document = v;
+        }
+        if let Some(v) = u.equal_splits {
+            base.equal_splits = v;
+        }
+        if let Some(v) = u.split_ext_suffix {
+            base.split_ext_suffix = v;
+        }
+        if let Some(ref v) = u.leech_filename_prefix {
+            base.leech_filename_prefix = v.clone();
+        }
+        if let Some(v) = u.leech_dump_chat {
+            base.leech_dump_chat = v;
+        }
+        if let Some(v) = u.leech_split_size {
+            base.leech_split_size = v;
+        }
+        if let Some(ref v) = u.excluded_extensions {
+            base.excluded_extensions = parse_extensions(v);
+        }
+        if let Some(ref v) = u.included_extensions {
+            base.included_extensions = parse_extensions(v);
+        }
+        if let Some(ref v) = u.name_substitute {
+            base.name_substitute = parse_name_substitutions(v);
+        }
+    }
+    base
+}
+
+/// Format an extension set sorted as a space-separated string.
+#[must_use]
+pub fn join_sorted_extensions(exts: &HashSet<String>) -> String {
+    let mut list: Vec<&str> = exts.iter().map(String::as_str).collect();
+    list.sort_unstable();
+    list.join(" ")
+}
+
+/// Format `NameSubRule` slice back into pipe-separated `find/replace[/s]` text.
+#[must_use]
+pub fn format_name_sub_rules(rules: &[NameSubRule]) -> String {
+    rules
+        .iter()
+        .map(|r| {
+            if r.case_sensitive {
+                format!("{}/{}/s", r.find, r.replace)
+            } else {
+                format!("{}/{}", r.find, r.replace)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// Active interactive text prompt awaiting the user's next message.
+#[derive(Debug, Clone)]
+pub enum PendingKind {
+    BotSetting { key: String },
+    BotPrivateFile,
+    UserSetting { key: String },
+    RssSubscribe,
+}
+
+struct PendingPrompt {
+    kind: PendingKind,
+    expires_at: Instant,
+}
+
+/// Shared live settings controller for `/bsetting`, `/usetting`, and `/users`.
+pub struct SettingsStore {
+    baseline: RuntimeSettings,
+    global: RwLock<RuntimeSettings>,
+    users: RwLock<HashMap<i64, UserSettings>>,
+    db: Option<Arc<MongoDatabase>>,
+    status_ui: Arc<StatusUi>,
+    prompts: Mutex<HashMap<(i64, i64), PendingPrompt>>,
+    secrets: Arc<[String]>,
+}
+
+impl SettingsStore {
+    /// Construct a new store seeded from startup `RuntimeSettings`.
+    pub fn new(
+        initial: RuntimeSettings,
+        db: Option<Arc<MongoDatabase>>,
+        status_ui: Arc<StatusUi>,
+        secrets: Arc<[String]>,
+    ) -> Self {
+        Self {
+            baseline: initial.clone(),
+            global: RwLock::new(initial),
+            users: RwLock::new(HashMap::new()),
+            db,
+            status_ui,
+            prompts: Mutex::new(HashMap::new()),
+            secrets,
+        }
+    }
+
+    /// Load existing per-user overrides from MongoDB `users` on startup.
+    pub async fn load_users_from_db(&self) {
+        let Some(db) = &self.db else {
+            return;
+        };
+        match db.list_users().await {
+            Ok(docs) => {
+                let mut map = self.users.write().await;
+                for d in docs {
+                    let Some(uid) = d
+                        .get_i64("_id")
+                        .ok()
+                        .or_else(|| d.get_i32("_id").ok().map(i64::from))
+                    else {
+                        continue;
+                    };
+                    let us = UserSettings::from_doc(&d);
+                    if us.override_count() > 0 {
+                        map.insert(uid, us);
+                    }
+                }
+            }
+            Err(err) => warn!(error = %err, "failed to load user settings from MongoDB"),
+        }
+    }
+
+    /// Effective [`TransferSettings`] for `user_id` (global merged with user overrides).
+    pub async fn effective_for_user(&self, user_id: Option<i64>) -> TransferSettings {
+        let g = self.global.read().await;
+        let users = self.users.read().await;
+        let u = user_id.and_then(|id| users.get(&id));
+        merge_transfer_settings(&g, u)
+    }
+
+    /// Current `INCOMPLETE_TASK_NOTIFIER` boolean flag.
+    pub async fn incomplete_notifier(&self) -> bool {
+        self.global.read().await.incomplete_task_notifier
+    }
+
+    /// Current `(rss_delay_secs, rss_chat_id)` tuple.
+    pub async fn rss_config(&self) -> (u64, i64) {
+        let g = self.global.read().await;
+        (g.rss_delay, g.rss_chat)
+    }
+
+    /// Register a 60-second input prompt for `(chat_id, user_id)`.
+    pub async fn set_prompt(&self, chat_id: i64, user_id: i64, kind: PendingKind) {
+        self.prompts.lock().await.insert(
+            (chat_id, user_id),
+            PendingPrompt {
+                kind,
+                expires_at: Instant::now() + INPUT_TIMEOUT,
+            },
+        );
+    }
+
+    /// Pop and return a non-expired prompt for `(chat_id, user_id)`.
+    pub async fn take_prompt(&self, chat_id: i64, user_id: i64) -> Option<PendingKind> {
+        let mut map = self.prompts.lock().await;
+        let p = map.remove(&(chat_id, user_id))?;
+        if Instant::now() <= p.expires_at {
+            Some(p.kind)
+        } else {
+            None
+        }
+    }
+
+    /// Cancel an active prompt for `(chat_id, user_id)`.
+    pub async fn clear_prompt(&self, chat_id: i64, user_id: i64) {
+        self.prompts.lock().await.remove(&(chat_id, user_id));
+    }
+
+    /// Apply one global setting edit, persist to MongoDB `settings.config`, and notify live components.
+    pub async fn apply_bot_setting(&self, key: &str, raw: &str) -> Result<String, String> {
+        let val = raw.trim();
+        let mut g = self.global.write().await;
+        let summary = match key {
+            "STATUS_UPDATE_INTERVAL" => {
+                let n = val
+                    .parse::<u64>()
+                    .map_err(|_| "Enter seconds (1..=60)".to_owned())?
+                    .clamp(1, 60);
+                g.status_update_interval = n;
+                self.status_ui.set_refresh_interval(n);
+                n.to_string()
+            }
+            "STATUS_LIMIT" => {
+                let n = val
+                    .parse::<usize>()
+                    .map_err(|_| "Enter count (1..=20)".to_owned())?
+                    .clamp(1, 20);
+                g.status_limit = n;
+                self.status_ui.set_status_limit(n);
+                n.to_string()
+            }
+            "AS_DOCUMENT" => {
+                let b = parse_toggle_bool(val)?;
+                g.as_document = b;
+                b.to_string()
+            }
+            "EQUAL_SPLITS" => {
+                let b = parse_toggle_bool(val)?;
+                g.equal_splits = b;
+                b.to_string()
+            }
+            "SPLIT_EXT_SUFFIX" => {
+                let b = parse_toggle_bool(val)?;
+                g.split_ext_suffix = b;
+                b.to_string()
+            }
+            "INCOMPLETE_TASK_NOTIFIER" => {
+                let b = parse_toggle_bool(val)?;
+                g.incomplete_task_notifier = b;
+                b.to_string()
+            }
+            "LEECH_FILENAME_PREFIX" => {
+                g.leech_filename_prefix = clear_if_dash(val);
+                g.leech_filename_prefix.clone()
+            }
+            "LEECH_DUMP_CHAT" => {
+                let n = if val == "-" {
+                    0
+                } else {
+                    val.parse::<i64>()
+                        .map_err(|_| "Enter numeric chat ID or - to clear".to_owned())?
+                };
+                g.leech_dump_chat = n;
+                n.to_string()
+            }
+            "LEECH_SPLIT_SIZE" => {
+                let n = if val == "-" {
+                    0
+                } else {
+                    val.parse::<u64>()
+                        .map_err(|_| "Enter bytes (0 or - to disable)".to_owned())?
+                };
+                g.leech_split_size = n;
+                n.to_string()
+            }
+            "EXCLUDED_EXTENSIONS" => {
+                g.excluded_extensions = clear_if_dash(val);
+                g.excluded_extensions.clone()
+            }
+            "INCLUDED_EXTENSIONS" => {
+                g.included_extensions = clear_if_dash(val);
+                g.included_extensions.clone()
+            }
+            "NAME_SUBSTITUTE" => {
+                g.name_substitute = clear_if_dash(val);
+                g.name_substitute.clone()
+            }
+            "QUEUE_ALL" => {
+                let n = val
+                    .parse::<usize>()
+                    .map_err(|_| "Enter integer >= 0".to_owned())?;
+                g.queue_all = n;
+                n.to_string()
+            }
+            "QUEUE_DOWNLOAD" => {
+                let n = val
+                    .parse::<usize>()
+                    .map_err(|_| "Enter integer >= 0".to_owned())?;
+                g.queue_download = n;
+                n.to_string()
+            }
+            "QUEUE_UPLOAD" => {
+                let n = val
+                    .parse::<usize>()
+                    .map_err(|_| "Enter integer >= 0".to_owned())?;
+                g.queue_upload = n;
+                n.to_string()
+            }
+            "RSS_DELAY" => {
+                let n = val
+                    .parse::<u64>()
+                    .map_err(|_| "Enter seconds (60..=86400)".to_owned())?
+                    .clamp(60, 86_400);
+                g.rss_delay = n;
+                n.to_string()
+            }
+            "RSS_CHAT" => {
+                let n = if val == "-" {
+                    0
+                } else {
+                    val.parse::<i64>()
+                        .map_err(|_| "Enter numeric chat ID or - to clear".to_owned())?
+                };
+                g.rss_chat = n;
+                n.to_string()
+            }
+            _ => return Err(format!("Unknown setting: {key}")),
+        };
+        let doc = g.to_doc();
+        let truncate_tasks = key == "INCOMPLETE_TASK_NOTIFIER" && !g.incomplete_task_notifier;
+        drop(g);
+
+        if let Some(db) = &self.db {
+            if let Err(err) = db.update_config(doc).await {
+                warn!(key, error = %err, "failed to persist bot setting to MongoDB");
+            }
+            if truncate_tasks {
+                let _ = db.trunc_table("tasks").await;
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Reset a single runtime bot setting back to its `.env` baseline value and persist.
+    pub async fn reset_single_bot_setting(&self, key: &str) -> Result<String, String> {
+        let base_val = Self::get_bot_var_value(&self.baseline, key)
+            .ok_or_else(|| format!("Unknown setting: {key}"))?;
+        let raw = if base_val.is_empty() {
+            "-".to_owned()
+        } else {
+            base_val
+        };
+        self.apply_bot_setting(key, &raw).await
+    }
+
+    /// Return the current string value of a non-secret bot config variable.
+    fn get_bot_var_value(g: &RuntimeSettings, key: &str) -> Option<String> {
+        let val = match key {
+            "STATUS_UPDATE_INTERVAL" => g.status_update_interval.to_string(),
+            "STATUS_LIMIT" => g.status_limit.to_string(),
+            "AS_DOCUMENT" => g.as_document.to_string(),
+            "EQUAL_SPLITS" => g.equal_splits.to_string(),
+            "SPLIT_EXT_SUFFIX" => g.split_ext_suffix.to_string(),
+            "INCOMPLETE_TASK_NOTIFIER" => g.incomplete_task_notifier.to_string(),
+            "LEECH_FILENAME_PREFIX" => g.leech_filename_prefix.clone(),
+            "LEECH_DUMP_CHAT" => g.leech_dump_chat.to_string(),
+            "LEECH_SPLIT_SIZE" => g.leech_split_size.to_string(),
+            "EXCLUDED_EXTENSIONS" => g.excluded_extensions.clone(),
+            "INCLUDED_EXTENSIONS" => g.included_extensions.clone(),
+            "NAME_SUBSTITUTE" => g.name_substitute.clone(),
+            "QUEUE_ALL" => g.queue_all.to_string(),
+            "QUEUE_DOWNLOAD" => g.queue_download.to_string(),
+            "QUEUE_UPLOAD" => g.queue_upload.to_string(),
+            "RSS_DELAY" => g.rss_delay.to_string(),
+            "RSS_CHAT" => g.rss_chat.to_string(),
+            _ => return None,
+        };
+        Some(val)
+    }
+
+    /// List filenames stored inside MongoDB `settings.files` (`.` decoded from `__`).
+    pub async fn list_private_files(&self) -> Vec<String> {
+        let Some(db) = &self.db else {
+            return Vec::new();
+        };
+        let Ok(Some(doc)) = db.load_private_files().await else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = doc
+            .keys()
+            .filter(|k| k.as_str() != "_id")
+            .map(|k| private_file_path_from_db_key(k))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Save a private file upload locally under `private_files/` and inside MongoDB `settings.files`.
+    pub async fn handle_private_file_input(
+        &self,
+        client: &Client,
+        message: &GrMessage,
+    ) -> Result<String, String> {
+        if let Some(Media::Document(doc)) = message.media() {
+            let raw_name = doc.name().unwrap_or_default().to_owned();
+            let safe_name = sanitize_private_filename(&raw_name)
+                .ok_or_else(|| "Rejected unsafe or protected filename.".to_owned())?;
+            let mut bytes = Vec::new();
+            let mut stream = client.iter_download(&Media::Document(doc));
+            while let Some(chunk) = stream
+                .next()
+                .await
+                .map_err(|e| format!("failed to download file: {e}"))?
+            {
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() > MAX_PRIVATE_FILE_BYTES {
+                    return Err("Private file exceeds 5 MiB limit.".to_owned());
+                }
+            }
+            tokio::fs::create_dir_all(PRIVATE_FILES_DIR)
+                .await
+                .map_err(|e| format!("cannot create {PRIVATE_FILES_DIR}: {e}"))?;
+            let dest = PathBuf::from(PRIVATE_FILES_DIR).join(&safe_name);
+            tokio::fs::write(&dest, &bytes)
+                .await
+                .map_err(|e| format!("cannot write private file: {e}"))?;
+            if let Some(db) = &self.db {
+                db.update_private_file(&safe_name, Some(bytes))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(format!(
+                "✅ Saved private file <code>{}</code>.",
+                escape_html(&safe_name)
+            ));
+        }
+
+        // Plain text deletes the named private file (matching Python's update_private_file).
+        let raw_name = message.text().trim();
+        let safe_name = sanitize_private_filename(raw_name)
+            .ok_or_else(|| "Invalid or protected filename.".to_owned())?;
+        let dest = PathBuf::from(PRIVATE_FILES_DIR).join(&safe_name);
+        let _ = tokio::fs::remove_file(&dest).await;
+        if let Some(db) = &self.db {
+            db.update_private_file(&safe_name, None)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(format!(
+            "🗑 Removed private file <code>{}</code>.",
+            escape_html(&safe_name)
+        ))
+    }
+
+    /// Reset all runtime bot settings back to `.env` baseline and sync MongoDB.
+    pub async fn reset_bot_settings(&self) {
+        let base = self.baseline.clone();
+        self.status_ui
+            .set_refresh_interval(base.status_update_interval);
+        self.status_ui.set_status_limit(base.status_limit);
+        *self.global.write().await = base.clone();
+        if let Some(db) = &self.db
+            && let Err(err) = db.update_config(base.to_doc()).await
+        {
+            warn!(error = %err, "failed to persist reset bot settings to MongoDB");
+        }
+    }
+
+    /// Apply one per-user override and persist via Python's `$replaceRoot` pipeline.
+    pub async fn apply_user_setting(
+        &self,
+        user_id: i64,
+        key: &str,
+        raw: &str,
+    ) -> Result<String, String> {
+        let val = raw.trim();
+        let mut users = self.users.write().await;
+        let entry = users.entry(user_id).or_default();
+        let summary = match key {
+            "AS_DOCUMENT" => {
+                let v = parse_opt_bool(val)?;
+                entry.as_document = v;
+                v.map_or_else(|| "default".to_owned(), |b| b.to_string())
+            }
+            "EQUAL_SPLITS" => {
+                let v = parse_opt_bool(val)?;
+                entry.equal_splits = v;
+                v.map_or_else(|| "default".to_owned(), |b| b.to_string())
+            }
+            "SPLIT_EXT_SUFFIX" => {
+                let v = parse_opt_bool(val)?;
+                entry.split_ext_suffix = v;
+                v.map_or_else(|| "default".to_owned(), |b| b.to_string())
+            }
+            "MEDIA_GROUP" => {
+                let v = parse_opt_bool(val)?;
+                entry.media_group = v;
+                v.map_or_else(|| "default".to_owned(), |b| b.to_string())
+            }
+            "LEECH_FILENAME_PREFIX" => {
+                entry.leech_filename_prefix = opt_string(val);
+                entry
+                    .leech_filename_prefix
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned())
+            }
+            "LEECH_DUMP_CHAT" => {
+                entry.leech_dump_chat = if val == "-" {
+                    None
+                } else {
+                    Some(
+                        val.parse::<i64>()
+                            .map_err(|_| "Enter numeric chat ID or - to reset".to_owned())?,
+                    )
+                };
+                entry
+                    .leech_dump_chat
+                    .map_or_else(|| "default".to_owned(), |n| n.to_string())
+            }
+            "LEECH_SPLIT_SIZE" => {
+                entry.leech_split_size = if val == "-" {
+                    None
+                } else {
+                    Some(
+                        val.parse::<u64>()
+                            .map_err(|_| "Enter bytes or - to reset".to_owned())?,
+                    )
+                };
+                entry
+                    .leech_split_size
+                    .map_or_else(|| "default".to_owned(), |n| n.to_string())
+            }
+            "NAME_SUBSTITUTE" => {
+                entry.name_substitute = opt_string(val);
+                entry
+                    .name_substitute
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned())
+            }
+            "EXCLUDED_EXTENSIONS" => {
+                entry.excluded_extensions = opt_string(val);
+                entry
+                    .excluded_extensions
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned())
+            }
+            "INCLUDED_EXTENSIONS" => {
+                entry.included_extensions = opt_string(val);
+                entry
+                    .included_extensions
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned())
+            }
+            _ => return Err(format!("Unknown user setting: {key}")),
+        };
+        let cloned = entry.clone();
+        drop(users);
+        self.persist_user(user_id, &cloned).await;
+        Ok(summary)
+    }
+
+    /// Clear all customizable settings for `user_id` (preserving `AUTH`, `SUDO`, and binary files).
+    pub async fn reset_user_settings(&self, user_id: i64) {
+        self.users.write().await.remove(&user_id);
+        let empty = UserSettings::default();
+        self.persist_user(user_id, &empty).await;
+    }
+
+    async fn persist_user(&self, user_id: i64, us: &UserSettings) {
+        let Some(db) = &self.db else {
+            return;
+        };
+        let (mut auth, mut sudo, mut tids) = (None, None, None);
+        if let Ok(Some(existing)) = db.load_user_doc(user_id).await {
+            auth = existing.get_bool("AUTH").ok();
+            sudo = existing.get_bool("SUDO").ok();
+            tids = existing.get_array("thread_ids").ok().map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_i64().or_else(|| v.as_i32().map(i64::from)))
+                    .collect::<Vec<_>>()
+            });
+        }
+        let doc = us.to_doc(auth, sudo, tids.as_deref());
+        if let Err(err) = db.update_user_data(user_id, doc).await {
+            warn!(user_id, error = %err, "failed to save user settings to MongoDB");
+        }
+    }
+
+    fn bot_settings_root_menu(&self) -> (String, ReplyMarkup) {
+        let db_status = if let Some(db) = &self.db {
+            format!("Connected (<code>{}</code>)", escape_html(db.db().name()))
+        } else {
+            "Offline (in-memory / local fallback)".to_owned()
+        };
+        let text = format!(
+            "<b>Bot Settings</b>\n<b>MongoDB:</b> {db_status}\n<i>Secrets (</i><code>BOT_TOKEN</code>, <code>TELEGRAM_HASH</code>, <code>DATABASE_URL</code><i>) are locked for security.</i>"
+        );
+        let mut bm = ButtonMaker::new();
+        bm.data_button("Config Variables", "bs:var:0:view", ButtonPosition::Body);
+        bm.data_button("Private Files", "bs:priv", ButtonPosition::Body);
+        bm.data_button("Reset All", "bs:rst", ButtonPosition::Footer);
+        bm.data_button("Close", "bs:cl", ButtonPosition::Footer);
+        (text, bm.build_menu(2, 2, 2))
+    }
+
+    fn bot_vars_page(page: usize, edit_mode: bool) -> (String, ReplyMarkup) {
+        let total_pages = BOT_VAR_KEYS.len().div_ceil(BOT_VARS_PER_PAGE).max(1);
+        let page = page.min(total_pages - 1);
+        let start = page * BOT_VARS_PER_PAGE;
+        let end = (start + BOT_VARS_PER_PAGE).min(BOT_VAR_KEYS.len());
+        let state_label = if edit_mode { "edit" } else { "view" };
+        let text = format!(
+            "<b>Config Variables</b> | Page: <code>{page}</code> | State: <code>{state_label}</code>\n<i>Tap any variable to {action}.</i>",
+            action = if edit_mode {
+                "edit its value"
+            } else {
+                "inspect its value"
+            }
+        );
+
+        let mut bm = ButtonMaker::new();
+        for &key in &BOT_VAR_KEYS[start..end] {
+            let cb = if edit_mode {
+                format!("bs:ed:{key}:{page}")
+            } else {
+                format!("bs:vw:{key}:{page}")
+            };
+            bm.data_button(key, cb, ButtonPosition::Body);
+        }
+        if edit_mode {
+            bm.data_button("View", format!("bs:var:{page}:view"), ButtonPosition::Body);
+        } else {
+            bm.data_button("Edit", format!("bs:var:{page}:edit"), ButtonPosition::Body);
+        }
+        bm.data_button("Back", "bs:main", ButtonPosition::Body);
+        bm.data_button("Close", "bs:cl", ButtonPosition::Body);
+        for p in 0..total_pages {
+            bm.data_button(
+                p.to_string(),
+                format!("bs:var:{p}:{state_label}"),
+                ButtonPosition::Footer,
+            );
+        }
+        (text, bm.build_menu(2, 2, 4))
+    }
+
+    fn bot_var_editor(g: &RuntimeSettings, key: &str, page: usize) -> (String, ReplyMarkup) {
+        let cur = Self::get_bot_var_value(g, key).unwrap_or_default();
+        let display = escape_html(empty_or(&cur, "None"));
+        let text = format!(
+            "Send a valid value for <code>{key}</code>.\n<b>Current value:</b> <code>{display}</code>\n<i>Send </i><code>-</code><i> to clear. Timeout: 60 sec.</i>"
+        );
+        let mut bm = ButtonMaker::new();
+        if is_bool_bot_var(key) {
+            let cur_bool = cur.eq_ignore_ascii_case("true");
+            bm.data_button(
+                format!("Toggle ({} -> {})", on_off(cur_bool), on_off(!cur_bool)),
+                format!("bs:tog:{key}:{page}"),
+                ButtonPosition::Header,
+            );
+        }
+        bm.data_button("Back", format!("bs:var:{page}:edit"), ButtonPosition::Body);
+        bm.data_button(
+            "Default",
+            format!("bs:rv:{key}:{page}"),
+            ButtonPosition::Body,
+        );
+        bm.data_button("Close", "bs:cl", ButtonPosition::Footer);
+        (text, bm.build_menu(2, 2, 2))
+    }
+
+    async fn bot_private_files_menu(&self) -> (String, ReplyMarkup) {
+        let files = self.list_private_files().await;
+        let list_text = if files.is_empty() {
+            "<i>No private files stored in MongoDB yet.</i>".to_owned()
+        } else {
+            files
+                .iter()
+                .map(|f| format!("• <code>{}</code>", escape_html(f)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = format!(
+            "<b>Private Files</b> (<code>settings.files</code>)\n{list_text}\n\n\
+<i>Send a document (≤ 5 MiB) to upload/replace, or send a filename as text to delete it.</i>\n<b>Timeout:</b> 60 sec"
+        );
+        let mut bm = ButtonMaker::new();
+        bm.data_button("Back", "bs:main", ButtonPosition::Body);
+        bm.data_button("Close", "bs:cl", ButtonPosition::Body);
+        (text, bm.build_menu(2, 2, 2))
+    }
+
+    fn user_settings_menu(
+        user_id: i64,
+        g: &RuntimeSettings,
+        u: Option<&UserSettings>,
+    ) -> (String, ReplyMarkup) {
+        let eff_doc = u.and_then(|x| x.as_document).unwrap_or(g.as_document);
+        let eff_eq = u.and_then(|x| x.equal_splits).unwrap_or(g.equal_splits);
+        let eff_ext = u
+            .and_then(|x| x.split_ext_suffix)
+            .unwrap_or(g.split_ext_suffix);
+        let eff_mg = u.and_then(|x| x.media_group).unwrap_or(false);
+        let eff_prefix = u
+            .and_then(|x| x.leech_filename_prefix.as_deref())
+            .unwrap_or(&g.leech_filename_prefix);
+        let eff_dump = u
+            .and_then(|x| x.leech_dump_chat)
+            .unwrap_or(g.leech_dump_chat);
+        let eff_split = u
+            .and_then(|x| x.leech_split_size)
+            .unwrap_or(g.leech_split_size);
+        let eff_excl = u
+            .and_then(|x| x.excluded_extensions.as_deref())
+            .unwrap_or(&g.excluded_extensions);
+        let eff_incl = u
+            .and_then(|x| x.included_extensions.as_deref())
+            .unwrap_or(&g.included_extensions);
+        let eff_sub = u
+            .and_then(|x| x.name_substitute.as_deref())
+            .unwrap_or(&g.name_substitute);
+
+        let text = format!(
+            "<b>User Settings</b> (<code>{user_id}</code>)\n<i>Personal overrides saved in MongoDB </i><code>users</code><i>. Send </i><code>-</code><i> to reset a field.</i>\n\n\
+<b>As Document:</b> <code>{eff_doc}</code> | <b>Equal Splits:</b> <code>{eff_eq}</code>\n\
+<b>Split Ext Suffix:</b> <code>{eff_ext}</code> | <b>Media Group:</b> <code>{eff_mg}</code>\n\
+<b>Prefix:</b> <code>{}</code>\n\
+<b>Dump Chat:</b> <code>{eff_dump}</code> | <b>Split Size:</b> <code>{eff_split}</code>\n\
+<b>Excluded Ext:</b> <code>{}</code>\n\
+<b>Included Ext:</b> <code>{}</code>\n\
+<b>Name Substitute:</b> <code>{}</code>",
+            escape_html(empty_or(eff_prefix, "None")),
+            escape_html(empty_or(eff_excl, "None")),
+            escape_html(empty_or(eff_incl, "None")),
+            escape_html(empty_or(eff_sub, "None")),
+        );
+
+        let mut bm = ButtonMaker::new();
+        bm.data_button(
+            format!("As Doc: {}", on_off(eff_doc)),
+            format!("us:tog:{user_id}:AS_DOCUMENT"),
+            ButtonPosition::Body,
+        );
+        bm.data_button(
+            format!("Equal Splits: {}", on_off(eff_eq)),
+            format!("us:tog:{user_id}:EQUAL_SPLITS"),
+            ButtonPosition::Body,
+        );
+        bm.data_button(
+            format!("Ext Suffix: {}", on_off(eff_ext)),
+            format!("us:tog:{user_id}:SPLIT_EXT_SUFFIX"),
+            ButtonPosition::Body,
+        );
+        bm.data_button(
+            format!("Media Group: {}", on_off(eff_mg)),
+            format!("us:tog:{user_id}:MEDIA_GROUP"),
+            ButtonPosition::Body,
+        );
+        for (label, key) in [
+            ("Prefix", "LEECH_FILENAME_PREFIX"),
+            ("Dump Chat", "LEECH_DUMP_CHAT"),
+            ("Split Size", "LEECH_SPLIT_SIZE"),
+            ("Excluded Ext", "EXCLUDED_EXTENSIONS"),
+            ("Included Ext", "INCLUDED_EXTENSIONS"),
+            ("Name Sub", "NAME_SUBSTITUTE"),
+        ] {
+            bm.data_button(
+                label,
+                format!("us:ed:{user_id}:{key}"),
+                ButtonPosition::Body,
+            );
+        }
+        bm.data_button(
+            "Reset Mine",
+            format!("us:rst:{user_id}"),
+            ButtonPosition::Footer,
+        );
+        bm.data_button("Close", format!("us:cl:{user_id}"), ButtonPosition::Footer);
+        (text, bm.build_menu(2, 2, 2))
+    }
+
+    /// Handle `/bsetting` (`/bs`) — owner/sudo only.
+    pub async fn handle_bsetting_cmd(&self, message: &GrMessage, access: &AccessPolicy) {
+        let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
+        if !can_sudo(access, user_id) {
+            let _ = message
+                .reply(html_message(mltb_core::ui().get("common.owner_only")))
+                .await;
+            return;
+        }
+        let (text, markup) = self.bot_settings_root_menu();
+        let _ = message
+            .reply(html_message(&text).reply_markup(markup))
+            .await;
+    }
+
+    /// Handle `bs:*` callbacks for `/bsetting` (root, paginated vars, view/edit, per-var default, private files).
+    pub async fn handle_bsetting_callback(
+        &self,
+        query: &CallbackQuery,
+        parts: &[&str],
+        access: &AccessPolicy,
+    ) {
+        let clicker = query.sender_id().bot_api_dialog_id();
+        if !can_sudo(access, clicker) {
+            let _ = query
+                .answer()
+                .alert(mltb_core::ui().get("common.owner_only"))
+                .send()
+                .await;
+            return;
+        }
+        let op = parts.get(1).copied().unwrap_or("");
+        let chat_id = query.peer_id().bot_api_dialog_id().unwrap_or(0);
+        let uid = clicker.unwrap_or(0);
+        match op {
+            "cl" => {
+                self.clear_prompt(chat_id, uid).await;
+                let _ = query.answer().send().await;
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.delete().await;
+                }
+            }
+            "main" => {
+                self.clear_prompt(chat_id, uid).await;
+                let _ = query.answer().send().await;
+                let (text, markup) = self.bot_settings_root_menu();
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            "var" => {
+                self.clear_prompt(chat_id, uid).await;
+                let page = parts
+                    .get(2)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let edit_mode = parts.get(3).copied() == Some("edit");
+                let _ = query.answer().send().await;
+                let (text, markup) = Self::bot_vars_page(page, edit_mode);
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            "vw" => {
+                let key = parts.get(2).copied().unwrap_or("");
+                let g = self.global.read().await;
+                let val = Self::get_bot_var_value(&g, key).unwrap_or_default();
+                drop(g);
+                let msg = format!("{key} = {}", empty_or(&val, "(empty)"));
+                let _ = query.answer().alert(&msg).send().await;
+            }
+            "ed" => {
+                let key = parts.get(2).copied().unwrap_or("").to_owned();
+                let page = parts
+                    .get(3)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                self.set_prompt(chat_id, uid, PendingKind::BotSetting { key: key.clone() })
+                    .await;
+                let _ = query.answer().send().await;
+                let g = self.global.read().await;
+                let (text, markup) = Self::bot_var_editor(&g, &key, page);
+                drop(g);
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            "tog" => {
+                let key = parts.get(2).copied().unwrap_or("");
+                let page = parts
+                    .get(3)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                self.clear_prompt(chat_id, uid).await;
+                let current = {
+                    let g = self.global.read().await;
+                    Self::get_bot_var_value(&g, key).is_some_and(|v| v.eq_ignore_ascii_case("true"))
+                };
+                let next = if current { "false" } else { "true" };
+                let _ = self.apply_bot_setting(key, next).await;
+                let _ = query.answer().text(format!("{key} = {next}")).send().await;
+                let (text, markup) = Self::bot_vars_page(page, true);
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            "rv" => {
+                let key = parts.get(2).copied().unwrap_or("");
+                let page = parts
+                    .get(3)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                self.clear_prompt(chat_id, uid).await;
+                let res = self.reset_single_bot_setting(key).await;
+                let toast = match res {
+                    Ok(v) => format!("{key} reset to {}", empty_or(&v, "(empty)")),
+                    Err(e) => e,
+                };
+                let _ = query.answer().text(&toast).send().await;
+                let (text, markup) = Self::bot_vars_page(page, true);
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            "priv" => {
+                self.set_prompt(chat_id, uid, PendingKind::BotPrivateFile)
+                    .await;
+                let _ = query.answer().send().await;
+                let (text, markup) = self.bot_private_files_menu().await;
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            "rst" => {
+                self.clear_prompt(chat_id, uid).await;
+                self.reset_bot_settings().await;
+                let _ = query
+                    .answer()
+                    .text("Reset all to .env defaults.")
+                    .send()
+                    .await;
+                let (text, markup) = self.bot_settings_root_menu();
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            _ => {
+                let _ = query.answer().send().await;
+            }
+        }
+    }
+
+    /// Handle `/usetting` (`/us`).
+    pub async fn handle_usetting_cmd(&self, message: &GrMessage) {
+        let Some(uid) = message.sender_id().and_then(|id| id.bot_api_dialog_id()) else {
+            return;
+        };
+        let g = self.global.read().await;
+        let users = self.users.read().await;
+        let (text, markup) = Self::user_settings_menu(uid, &g, users.get(&uid));
+        drop(users);
+        drop(g);
+        let _ = message
+            .reply(html_message(&text).reply_markup(markup))
+            .await;
+    }
+
+    /// Handle `us:*` callbacks for `/usetting`.
+    pub async fn handle_usetting_callback(&self, query: &CallbackQuery, parts: &[&str]) {
+        let op = parts.get(1).copied().unwrap_or("");
+        let owner_uid = parts
+            .get(2)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let clicker = query.sender_id().bot_api_dialog_id().unwrap_or(0);
+        if clicker != owner_uid {
+            let _ = query
+                .answer()
+                .alert(mltb_core::ui().get("common.not_yours"))
+                .send()
+                .await;
+            return;
+        }
+        let chat_id = query.peer_id().bot_api_dialog_id().unwrap_or(0);
+        match op {
+            "cl" => {
+                self.clear_prompt(chat_id, clicker).await;
+                let _ = query.answer().send().await;
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.delete().await;
+                }
+            }
+            "rst" => {
+                self.reset_user_settings(clicker).await;
+                let _ = query.answer().text("User settings reset.").send().await;
+                let g = self.global.read().await;
+                let (text, markup) = Self::user_settings_menu(clicker, &g, None);
+                drop(g);
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            "tog" => {
+                let key = parts.get(3).copied().unwrap_or("");
+                let current = {
+                    let g = self.global.read().await;
+                    let users = self.users.read().await;
+                    let u = users.get(&clicker);
+                    match key {
+                        "AS_DOCUMENT" => u.and_then(|x| x.as_document).unwrap_or(g.as_document),
+                        "EQUAL_SPLITS" => u.and_then(|x| x.equal_splits).unwrap_or(g.equal_splits),
+                        "SPLIT_EXT_SUFFIX" => u
+                            .and_then(|x| x.split_ext_suffix)
+                            .unwrap_or(g.split_ext_suffix),
+                        "MEDIA_GROUP" => u.and_then(|x| x.media_group).unwrap_or(false),
+                        _ => false,
+                    }
+                };
+                let next = if current { "false" } else { "true" };
+                let _ = self.apply_user_setting(clicker, key, next).await;
+                let _ = query.answer().text(format!("{key} = {next}")).send().await;
+                let g = self.global.read().await;
+                let users = self.users.read().await;
+                let (text, markup) = Self::user_settings_menu(clicker, &g, users.get(&clicker));
+                drop(users);
+                drop(g);
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
+                }
+            }
+            "ed" => {
+                let key = parts.get(3).copied().unwrap_or("").to_owned();
+                self.set_prompt(
+                    chat_id,
+                    clicker,
+                    PendingKind::UserSetting { key: key.clone() },
+                )
+                .await;
+                let _ = query.answer().send().await;
+                let prompt = format!(
+                    "Send value for your <code>{key}</code> (60s timeout, send <code>-</code> to reset to default):"
+                );
+                let _ = query.answer().reply(html_message(&prompt)).await;
+            }
+            _ => {
+                let _ = query.answer().send().await;
+            }
+        }
+    }
+
+    /// Handle `/users` — list MongoDB users (or in-memory state) — owner/sudo only.
+    pub async fn handle_users_cmd(
+        &self,
+        client: &Client,
+        message: &GrMessage,
+        access_store: &AccessStore,
+    ) {
+        let access = access_store.snapshot().await;
+        let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
+        if !can_sudo(&access, user_id) {
+            let _ = message
+                .reply(html_message(mltb_core::ui().get("common.owner_only")))
+                .await;
+            return;
+        }
+
+        let mut lines = Vec::new();
+        if let Some(db) = &self.db {
+            match db.list_users().await {
+                Ok(docs) => {
+                    for d in docs {
+                        let Some(uid) = d
+                            .get_i64("_id")
+                            .ok()
+                            .or_else(|| d.get_i32("_id").ok().map(i64::from))
+                        else {
+                            continue;
+                        };
+                        let auth = d.get_bool("AUTH").unwrap_or(false);
+                        let sudo = d.get_bool("SUDO").unwrap_or(false);
+                        let overrides = UserSettings::from_doc(&d).override_count();
+                        lines.push(format!(
+                            "<code>{uid}</code> | AUTH: {auth} | SUDO: {sudo} | Overrides: {overrides}"
+                        ));
+                    }
+                }
+                Err(err) => {
+                    let _ = message
+                        .reply(html_message(&format!(
+                            "❌ DB error: <code>{}</code>",
+                            escape_html(&redact_error(&err, &self.secrets))
+                        )))
+                        .await;
+                    return;
+                }
+            }
+        } else {
+            let users = self.users.read().await;
+            let mut ids: HashSet<i64> = users.keys().copied().collect();
+            ids.extend(&access.authorized_chats);
+            ids.extend(&access.sudo_users);
+            let mut sorted: Vec<i64> = ids.into_iter().collect();
+            sorted.sort_unstable();
+            for uid in sorted {
+                let auth = access.authorized_chats.contains(&uid);
+                let sudo = access.sudo_users.contains(&uid);
+                let overrides = users.get(&uid).map_or(0, UserSettings::override_count);
+                lines.push(format!(
+                    "<code>{uid}</code> | AUTH: {auth} | SUDO: {sudo} | Overrides: {overrides}"
+                ));
+            }
+        }
+
+        let body = if lines.is_empty() {
+            "<b>Users</b>\n<i>No users stored yet.</i>".to_owned()
+        } else {
+            format!("<b>Users ({})</b>\n{}", lines.len(), lines.join("\n"))
+        };
+
+        if body.len() <= 3800 {
+            let _ = message.reply(html_message(&body)).await;
+            return;
+        }
+
+        let plain = lines
+            .join("\n")
+            .replace("<code>", "")
+            .replace("</code>", "");
+        let tmp = std::env::temp_dir().join(format!("mltb_users_{}.txt", std::process::id()));
+        if tokio::fs::write(&tmp, plain).await.is_ok() {
+            if let Ok(uploaded) = client.upload_file(&tmp).await {
+                let input = grammers_client::message::InputMessage::new()
+                    .text("Users list")
+                    .document(uploaded);
+                let _ = message.reply(input).await;
+            }
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
+}
+
+fn can_sudo(access: &AccessPolicy, user_id: Option<i64>) -> bool {
+    (access.owner_id == 0 && access.sudo_users.is_empty()) || access.is_sudo(user_id)
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b { "ON" } else { "OFF" }
+}
+
+fn empty_or<'a>(s: &'a str, fallback: &'a str) -> &'a str {
+    if s.is_empty() { fallback } else { s }
+}
+
+fn clear_if_dash(val: &str) -> String {
+    if val == "-" {
+        String::new()
+    } else {
+        val.to_owned()
+    }
+}
+
+fn opt_string(val: &str) -> Option<String> {
+    if val == "-" {
+        None
+    } else {
+        Some(val.to_owned())
+    }
+}
+
+fn parse_toggle_bool(val: &str) -> Result<bool, String> {
+    match val.to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Ok(true),
+        "false" | "0" | "off" | "no" => Ok(false),
+        _ => Err("Enter true or false".to_owned()),
+    }
+}
+
+fn parse_opt_bool(val: &str) -> Result<Option<bool>, String> {
+    if val == "-" {
+        return Ok(None);
+    }
+    parse_toggle_bool(val).map(Some)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn sample_global() -> RuntimeSettings {
+        RuntimeSettings {
+            status_update_interval: 3,
+            status_limit: 4,
+            as_document: false,
+            leech_filename_prefix: "[BOT] ".into(),
+            leech_dump_chat: 0,
+            leech_split_size: 0,
+            equal_splits: false,
+            split_ext_suffix: false,
+            excluded_extensions: "exe".into(),
+            included_extensions: String::new(),
+            name_substitute: String::new(),
+            queue_all: 0,
+            queue_download: 0,
+            queue_upload: 0,
+            incomplete_task_notifier: false,
+            rss_delay: 600,
+            rss_chat: 0,
+        }
+    }
+
+    #[test]
+    fn merges_user_overrides_over_global_settings() {
+        let global = sample_global();
+        let user = UserSettings {
+            as_document: Some(true),
+            leech_filename_prefix: Some("[ME] ".into()),
+            leech_split_size: Some(1_000_000),
+            ..UserSettings::default()
+        };
+        let eff = merge_transfer_settings(&global, Some(&user));
+        assert!(eff.as_document);
+        assert_eq!(eff.leech_filename_prefix, "[ME] ");
+        assert_eq!(eff.leech_split_size, 1_000_000);
+        assert!(eff.excluded_extensions.contains("exe"));
+    }
+
+    #[test]
+    fn user_settings_doc_roundtrips_and_preserves_access_fields() {
+        let orig = UserSettings {
+            as_document: Some(true),
+            media_group: Some(true),
+            leech_filename_prefix: Some("[X]".into()),
+            leech_dump_chat: Some(-100123),
+            ..UserSettings::default()
+        };
+        let d = orig.to_doc(Some(true), Some(false), Some(&[10, 20]));
+        assert!(d.get_bool("AUTH").unwrap());
+        assert!(!d.get_bool("SUDO").unwrap());
+        assert_eq!(d.get_array("thread_ids").unwrap().len(), 2);
+
+        let parsed = UserSettings::from_doc(&d);
+        assert_eq!(parsed.as_document, Some(true));
+        assert_eq!(parsed.media_group, Some(true));
+        assert_eq!(parsed.leech_filename_prefix.as_deref(), Some("[X]"));
+        assert_eq!(parsed.leech_dump_chat, Some(-100123));
+        assert_eq!(parsed.override_count(), 4);
+    }
+
+    #[test]
+    fn sanitizes_private_filenames_and_blocks_protected_files() {
+        assert_eq!(
+            sanitize_private_filename("cookies.txt").as_deref(),
+            Some("cookies.txt")
+        );
+        assert_eq!(
+            sanitize_private_filename("rclone.conf").as_deref(),
+            Some("rclone.conf")
+        );
+        assert!(sanitize_private_filename("../.env").is_none());
+        assert!(sanitize_private_filename(".env").is_none());
+        assert!(sanitize_private_filename("bot.session").is_none());
+        assert!(sanitize_private_filename("access.json").is_none());
+        assert!(sanitize_private_filename("a/b.txt").is_none());
+    }
+
+    #[test]
+    fn bot_vars_paginate_cleanly_in_view_and_edit_modes() {
+        let (t0, _) = SettingsStore::bot_vars_page(0, false);
+        assert!(t0.contains("Page: <code>0</code>"));
+        assert!(t0.contains("State: <code>view</code>"));
+        let (t1, _) = SettingsStore::bot_vars_page(1, true);
+        assert!(t1.contains("Page: <code>1</code>"));
+        assert!(t1.contains("State: <code>edit</code>"));
+    }
+}

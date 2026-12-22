@@ -1,0 +1,219 @@
+{
+  "buttons": {
+    "reference_repo": "Reference Repo",
+    "code_owner": "Code Owner",
+    "back": "Back",
+    "cancel": "Cancel",
+    "close": "Close",
+    "yes": "Yes",
+    "yes_bang": "Yes!",
+    "no": "No",
+    "mp3": "MP3",
+    "audio_formats": "Audio Formats",
+    "best_video": "Best Video",
+    "best_videos": "Best Videos",
+    "best_audio": "Best Audio",
+    "best_audios": "Best Audios",
+    "all_added_tasks": "All Added Tasks",
+    "my_tasks": "My Tasks",
+    "status_overview": "📜",
+    "status_prev": "<<",
+    "status_next": ">>",
+    "status_refresh": "♻️",
+    "status_cancel_prefix": "✖ ",
+    "status_force_prefix": "⚡ ",
+    "log_display": "📑 Log Display"
+  },
+  "common": {
+    "unauthorized_command": "⚠️ You are not authorized to use this command.",
+    "owner_only": "⚠️ This command is restricted to the bot owner (configure <code>OWNER_ID</code>).",
+    "not_yours": "Not Yours!",
+    "error_prefix": "❌ {error}",
+    "unknown_peer": "❌ Cannot resolve chat peer for upload."
+  },
+  "start": {
+    "authorized": "Hey {first_name},\n\nI am mirror and leech telegram bot created with rust\n\ntype /help{suffix} to see available cmds",
+    "unauthorized": "<b>{app_name}</b>\n\n⚠️ You are not an authorized user! Ask the owner to add your ID or deploy your own instance.",
+    "default_name": "there"
+  },
+  "help": {
+    "header": "<b>Available Commands</b>\n<i>Tap a button below or send</i> <code>/help{suffix} &lt;cmd&gt;</code> <i>for detailed usage.</i>\n",
+    "item": "\n/{cmd}{suffix}{aliases}{args}{tag} — {desc}",
+    "unknown": "No help entry found for <code>{cmd}</code>.\nSend /help{suffix} to browse all commands."
+  },
+  "help_details": {
+    "start": "<b>/start{suffix}</b> — Welcome &amp; status check\n\n<b>Access:</b> Anyone\n<b>Usage:</b> <code>/start{suffix}</code>\n\nShows the welcome message with repository and owner links. Restricted users see an authorization notice.",
+    "help": "<b>/help{suffix}</b> — Interactive command help\n\n<b>Access:</b> Authorized\n<b>Usage:</b>\n• <code>/help{suffix}</code> — Browse all commands with buttons\n• <code>/help{suffix} &lt;cmd&gt;</code> — View detailed help for one command\n\n<b>Example:</b> <code>/help{suffix} ytdl</code>",
+    "ping": "<b>/ping{suffix}</b> — Measure MTProto latency\n\n<b>Access:</b> Authorized\n<b>Usage:</b> <code>/ping{suffix}</code>\n\nReplies with <i>Starting Ping</i> and edits it with round-trip latency in milliseconds.",
+    "id": "<b>/id{suffix}</b> — Inspect Telegram IDs\n\n<b>Access:</b> Anyone\n<b>Usage:</b> <code>/id{suffix}</code> (or reply to a message)\n\nShows your User ID, Chat ID, Message ID, and the replied-to Message ID if present.",
+    "echo": "<b>/echo{suffix}</b> — Echo text or a replied message\n\n<b>Access:</b> Authorized\n<b>Usage:</b>\n• <code>/echo{suffix} &lt;text&gt;</code>\n• Reply to a text message with <code>/echo{suffix}</code>\n\n<b>Example:</b> <code>/echo{suffix} hello world</code>",
+    "uptime": "<b>/uptime{suffix}</b> — Bot uptime\n\n<b>Access:</b> Authorized\n<b>Usage:</b> <code>/uptime{suffix}</code>\n\nDisplays how long the bot process has been running.",
+    "ytdl": "<b>/ytdl{suffix}</b> (aliases: <code>/yt{suffix}</code>, <code>/y{suffix}</code>) — Media downloader\n\n<b>Access:</b> Authorized\n<b>Usage:</b>\n• <code>/ytdl{suffix} &lt;url&gt;</code>\n• Reply to a message containing a URL with <code>/ytdl{suffix}</code>\n\n<b>Interactive menu:</b>\n• Grouped video/audio qualities with bitrate sub-menus\n• <b>MP3</b> (64/128/320K) and <b>Audio Formats</b> (0–10 quality)\n• Playlist presets (144p–2160p MP4/WEBM)\n• 120s selection timeout; live progress in /status{suffix}",
+    "status": "<b>/status{suffix}</b> — Active task dashboard\n\n<b>Access:</b> Authorized\n<b>Usage:</b>\n• <code>/status{suffix}</code> — All active tasks\n• <code>/status{suffix} me</code> — Only your tasks\n• <code>/status{suffix} &lt;user_id&gt;</code> — Specific user's tasks\n\n<b>Controls:</b> <code>📜</code> overview, <code>&lt;&lt;</code>/<code>&gt;&gt;</code> pagination, <code>♻️</code> manual refresh, cancel buttons, and auto-refresh footer (CPU, FREE, RAM, UPTIME).",
+    "cancel": "<b>/cancel{suffix}</b> (alias: <code>/c{suffix}</code>) — Cancel a single task\n\n<b>Access:</b> Task owner or bot Owner\n<b>Usage:</b>\n• Reply to an active command message with <code>/cancel{suffix}</code>\n• <code>/cancel{suffix} &lt;GID&gt;</code>\n\n<b>Tip:</b> Copy the GID directly from /status{suffix}.",
+    "cancelall": "<b>/cancelall{suffix}</b> — Bulk cancel active tasks\n\n<b>Access:</b> Authorized (owner can toggle All vs My Tasks)\n<b>Usage:</b> <code>/cancelall{suffix}</code>\n\nOpens an interactive menu to cancel tasks by status (Downloading, Uploading, QueuedDl, QueuedUp, All) with confirmation.",
+    "clean": "<b>/clean{suffix}</b> — Clean temporary downloads\n\n<b>Access:</b> Owner (open if <code>OWNER_ID=0</code>)\n<b>Usage:</b> <code>/clean{suffix}</code>\n\nRemoves unused files inside <code>downloads/</code> while <b>skipping active task folders</b> so running downloads/uploads are never broken.",
+    "log": "<b>/log{suffix}</b> — Download bot log file\n\n<b>Access:</b> Owner (open if <code>OWNER_ID=0</code>)\n<b>Usage:</b> <code>/log{suffix}</code>\n\nUploads the configured <code>LOG_FILE</code> (default <code>log.txt</code>) as a plain-text document.",
+    "shell": "<b>/shell{suffix}</b> — Execute shell command\n\n<b>Access:</b> Owner only (requires <code>OWNER_ID</code>)\n<b>Usage:</b> <code>/shell{suffix} &lt;command&gt;</code>\n\nRuns inside the bot container with a 30s timeout and secret redaction. Editing a <code>/shell{suffix}</code> message re-runs it. Output over 3000 bytes is uploaded as <code>shell_output.txt</code>.",
+    "clearlocals": "<b>/clearlocals{suffix}</b> (alias: <code>/clearloads{suffix}</code>) — Clear cached chat sessions\n\n<b>Access:</b> Owner (open if <code>OWNER_ID=0</code>)\n<b>Usage:</b> <code>/clearlocals{suffix}</code>\n\nRemoves cached interactive <code>/ytdl{suffix}</code> format-selection sessions for the current chat.",
+    "stats": "<b>/stats{suffix}</b> — Host &amp; tool statistics\n\n<b>Access:</b> Authorized\n<b>Usage:</b> <code>/stats{suffix}</code>\n\nShows bot &amp; OS uptime, CPU%, cores, disk, network TX/RX, RAM, swap, and <code>mltb-bot</code>/<code>ffmpeg</code>/<code>node</code> versions.",
+    "imdb": "<b>/imdb{suffix}</b> — Search IMDb titles\n\n<b>Access:</b> Authorized\n<b>Usage:</b> <code>/imdb{suffix} &lt;movie or show title&gt;</code>\n\n<b>Example:</b> <code>/imdb{suffix} The Matrix</code>\n\nQueries the live IMDb suggestion API and returns up to 5 titles with year, type, rank, cast, poster, and IMDb link buttons.",
+    "speedtest": "<b>/speedtest{suffix}</b> (alias: <code>/sp{suffix}</code>) — Live internet speedtest\n\n<b>Access:</b> Authorized\n<b>Usage:</b> <code>/speedtest{suffix}</code>\n\nRuns live Ookla HTTP ping, download, and upload tests against the nearest server and reports speeds, data used, server details, and client ISP info.",
+    "forcestart": "<b>/forcestart{suffix}</b> (alias: <code>/fs{suffix}</code>) — Force start a queued task\n\n<b>Access:</b> Task owner, Sudo, or Owner\n<b>Usage:</b>\n• Reply to a queued task command with <code>/fs{suffix} [fd|fu]</code>\n• <code>/fs{suffix} [fd|fu] &lt;GID&gt;</code>\n\n<code>fd</code> = force download queue, <code>fu</code> = force upload queue, omitted = force both.",
+    "auth": "<b>/auth{suffix}</b> — Authorize a user or chat\n\n<b>Access:</b> Owner or Sudo\n<b>Usage:</b> <code>/auth{suffix} [id|thread_id]</code> (or reply / run inside target chat)\n\nSaved persistently in <code>access.json</code>.",
+    "unauth": "<b>/unauth{suffix}</b> — Unauthorize a user or chat\n\n<b>Access:</b> Owner or Sudo\n<b>Usage:</b> <code>/unauth{suffix} [id|thread_id]</code> (or reply / run inside target chat)\n\nEntries set via <code>.env</code> must be removed from <code>.env</code>.",
+    "addsudo": "<b>/addsudo{suffix}</b> — Promote a user to sudo\n\n<b>Access:</b> Owner only\n<b>Usage:</b> <code>/addsudo{suffix} &lt;user_id&gt;</code> (or reply to user)\n\nSaved persistently in <code>access.json</code>.",
+    "rmsudo": "<b>/rmsudo{suffix}</b> — Demote a sudo user\n\n<b>Access:</b> Owner only\n<b>Usage:</b> <code>/rmsudo{suffix} &lt;user_id&gt;</code> (or reply to user)\n\nEntries set via <code>.env</code> must be removed from <code>.env</code>.",
+    "restart": "<b>/restart{suffix}</b> — Restart the bot\n\n<b>Access:</b> Owner or Sudo\n<b>Usage:</b> <code>/restart{suffix}</code>\n\nShows confirmation buttons, cleans temporary downloads, saves session + <code>.restartmsg</code>, exits cleanly, and edits the message to <i>Restarted Successfully!</i> on boot.",
+    "bsetting": "<b>/bsetting{suffix}</b> (alias: <code>/bs{suffix}</code>) — Bot settings menu\n\n<b>Access:</b> Owner or Sudo\n<b>Usage:</b> <code>/bsetting{suffix}</code>\n\nView and edit non-secret runtime settings (status interval, limits, leech defaults, queues, RSS delay/chat, incomplete task notifier). Persisted to MongoDB <code>settings.config</code> when connected.",
+    "usetting": "<b>/usetting{suffix}</b> (alias: <code>/us{suffix}</code>) — User settings menu\n\n<b>Access:</b> Authorized\n<b>Usage:</b> <code>/usetting{suffix}</code>\n\nConfigure your personal leech/universal overrides (<code>AS_DOCUMENT</code>, prefix, split size, equal splits, dump chat, extension filters, <code>NAME_SUBSTITUTE</code>). Persisted to MongoDB <code>users</code>.",
+    "users": "<b>/users{suffix}</b> — List users &amp; settings\n\n<b>Access:</b> Owner or Sudo\n<b>Usage:</b> <code>/users{suffix}</code>\n\nShows all users stored in MongoDB (or active in-memory overrides) with <code>AUTH</code>/<code>SUDO</code> status and customized setting counts.",
+    "rss": "<b>/rss{suffix}</b> — RSS subscription manager\n\n<b>Access:</b> Authorized\n<b>Usage:</b> <code>/rss{suffix}</code>\n\nSubscribe to RSS 2.0 / Atom feeds, list, fetch latest items, pause/resume, or delete subscriptions. Stored in MongoDB <code>rss.&lt;bot_id&gt;</code> and polled every <code>RSS_DELAY</code> seconds.",
+    "leech": "<b>/leech{suffix}</b> (alias: <code>/l{suffix}</code>) — Multi-backend, multi-link leecher\n\n<b>Access:</b> Authorized\n<b>Usage:</b>\n• <code>/leech{suffix} &lt;url&gt; [flags]</code> — Native <code>rust-http</code> (auto-resolves Pixeldrain, GitHub blob, Dropbox, GDrive public, MediaFire)\n• <code>/leech{suffix} -b [start:end]</code> — Bulk mode: reply to multi-line links or a <code>.txt</code> link list (up to 100), or paste multiple lines\n• <code>/leech{suffix} &lt;magnet:?...&gt;</code> / <code>.torrent</code> URL / reply to <code>.torrent</code> — <code>librqbit</code>\n• <code>/leech{suffix} ftp[s]://[user:pass@]host[:port]/path</code> — <code>rust-ftp</code>\n• <code>/leech{suffix} sftp://user:pass@host[:port]/path</code> — <code>rust-sftp</code>\n• Reply to Telegram media with <code>/leech{suffix} [-n name]</code> — <code>grammers</code> download\n\n<b>Flags:</b> <code>-n name</code>, <code>-c 1..16</code>, <code>-au user</code>, <code>-ap pass</code>, <code>-h K: V|K2: V2</code>, <code>-doc</code>, <code>-med</code>, <code>-sp bytes</code>, <code>-ses</code>, <code>-ns pattern</code>, <code>-f</code>/<code>-fd</code>/<code>-fu</code>\nPasswords are redacted from logs/errors; live progress in /status{suffix}."
+  },
+  "ping": {
+    "start": "<i>Starting Ping..</i>",
+    "result": "<b>Pong</b>\n<code>{ms} ms..</code>"
+  },
+  "id": {
+    "user_line": "<b>User ID:</b> <code>{user_id}</code> ({first_name}{username})",
+    "username_suffix": " (@{username})",
+    "user_unknown": "<b>User ID:</b> unknown",
+    "body": "{user_line}\n<b>Chat ID:</b> <code>{chat_id}</code> ({chat_type})\n<b>Message ID:</b> <code>{message_id}</code>",
+    "replied_line": "\n<b>Replied Message ID:</b> <code>{replied_id}</code>"
+  },
+  "echo": {
+    "usage": "Usage: <code>/echo{suffix} &lt;text&gt;</code> or reply to a text message."
+  },
+  "uptime": {
+    "body": "<b>Bot Uptime:</b> {uptime}"
+  },
+  "clean": {
+    "done": "🧹 <b>Cleaned downloads directory!</b>\n<b>Removed:</b> {items} item(s) ({size}){skipped}",
+    "skipped_line": "\n<b>Skipped active task(s):</b> {count}",
+    "failed": "❌ Failed to clean downloads directory: <code>{error}</code>"
+  },
+  "log": {
+    "missing": "Log file not found: <code>{path}</code>",
+    "empty": "Log file is empty: <code>{path}</code>",
+    "caption": "Bot log: {path}",
+    "display_header": "<b>Log Tail</b> (<code>{path}</code>)\n<pre>{content}</pre>"
+  },
+  "shell": {
+    "usage": "No command to execute was given.\nUsage: <code>/shell{suffix} &lt;command&gt;</code>",
+    "stdout_header": "<b>Stdout</b>\n<pre>{output}</pre>\n",
+    "stderr_header": "<b>Stderr</b>\n<pre>{output}</pre>",
+    "no_reply": "No Reply",
+    "timeout": "❌ Command timed out after {secs}s.",
+    "output_caption": "Shell output for: {cmd}"
+  },
+  "clearlocals": {
+    "done": "<code>Locals Cleared.</code> ({count} cached session(s) in this chat)"
+  },
+  "stats": {
+    "body": "<b>BOT VERSION</b>\n<b>Bot Version:</b> {bot_version}\n<b>FFmpeg:</b> {ffmpeg}\n<b>Node.js:</b> {node}\n\n<b>BOT SYSTEM</b>\n<b>Bot Uptime:</b> {uptime}\n<b>OS Uptime:</b> {os_uptime}\n<b>OS Arch:</b> {os} ({arch})\n\n<b>CPU:</b> {cpu_pct} ({cores} core(s))\n{cpu_bar}\n\n<b>RAM:</b> {ram_pct}\n{ram_bar}\n<b>Used:</b> {mem_used} | <b>Free:</b> {mem_free} | <b>Total:</b> {mem_total}\n\n<b>SWAP:</b> {swap_pct}\n{swap_bar}\n<b>Total:</b> {swap_total}\n\n<b>DISK:</b> {disk_pct}\n{disk_bar}\n<b>Used:</b> {disk_used} | <b>Free:</b> {disk_free} | <b>Total:</b> {disk_total}\n\n<b>BOT DATA</b>\n<b>Upload:</b> {net_tx} | <b>Download:</b> {net_rx}",
+    "unavailable": "N/A"
+  },
+  "speedtest": {
+    "initializing": "<i>Initializing Speedtest...</i>",
+    "body": "<b>SPEEDTEST INFO</b>\n<b>Upload:</b> <code>{upload}</code>\n<b>Download:</b> <code>{download}</code>\n<b>Ping:</b> <code>{ping}</code>\n<b>Time:</b> <code>{time}</code>\n<b>Data Sent:</b> <code>{data_sent}</code>\n<b>Data Received:</b> <code>{data_received}</code>\n\n<b>SPEEDTEST SERVER</b>\n<b>Name:</b> <code>{server_name}</code>\n<b>Country:</b> <code>{server_country}, {server_cc}</code>\n<b>Sponsor:</b> <code>{server_sponsor}</code>\n<b>Latency:</b> <code>{server_latency}</code>\n<b>Latitude:</b> <code>{server_lat}</code>\n<b>Longitude:</b> <code>{server_lon}</code>\n\n<b>CLIENT DETAILS</b>\n<b>IP Address:</b> <code>{client_ip}</code>\n<b>Latitude:</b> <code>{client_lat}</code>\n<b>Longitude:</b> <code>{client_lon}</code>\n<b>Country:</b> <code>{client_country}</code>\n<b>ISP:</b> <code>{client_isp}</code>\n<b>ISP Rating:</b> <code>{client_rating}</code>"
+  },
+  "imdb": {
+    "usage": "Usage: <code>/imdb{suffix} &lt;movie or show title&gt;</code>",
+    "not_found": "No IMDb results found for: <code>{query}</code>",
+    "header": "<b>IMDb Results for \"{query}\"</b>\n",
+    "item": "\n<b>{index}.</b> <a href=\"https://www.imdb.com/title/{id}/\">{title}</a> ({year})\n<b>Type:</b> <code>{kind}</code>{rank}\n{stars}<b>ID:</b> <code>{id}</code>\n",
+    "rank_suffix": " | <b>Rank:</b> <code>#{rank}</code>",
+    "stars_prefix": "<b>Cast:</b> {stars}\n",
+    "no_year": "?",
+    "no_type": "title"
+  },
+  "ytdl": {
+    "usage": "Usage: <code>/ytdl{suffix} &lt;url&gt;</code>",
+    "choose_video": "<b>Choose Video Quality:</b>\n<code>{title}</code>\n<b>Timeout:</b> {timeout}",
+    "choose_playlist": "<b>Choose Playlist Videos Quality:</b>\n<code>{title}</code>\n<b>Timeout:</b> {timeout}",
+    "choose_bitrate": "<b>Choose Bit rate for {group}:</b>\n<b>Timeout:</b> {timeout}",
+    "choose_mp3": "<b>Choose mp3 Audio{plural} Bitrate:</b>\n<b>Timeout:</b> {timeout}",
+    "choose_audio_format": "<b>Choose Audio{plural} Format:</b>\n<b>Timeout:</b> {timeout}",
+    "choose_audio_quality": "<b>Choose Audio{plural} Quality ({format}):</b>\n0 is best and 10 is worst\n<b>Timeout:</b> {timeout}",
+    "single_variant_button": "{key} ({size})",
+    "bitrate_button": "{tbr}K ({size})",
+    "mp3_button": "{bitrate}K-mp3",
+    "playlist_mp4_button": "{height}-mp4",
+    "playlist_webm_button": "{height}-webm",
+    "timed_out": "Timed Out. Task has been cancelled!",
+    "cancelled": "Task has been cancelled.",
+    "stopped_by_user": "Stopped by User!",
+    "playlist_empty": "No downloadable entries in playlist.",
+    "worker_exited": "download worker exited unexpectedly",
+    "upload_caption": "{title}\nSize: {size}  ·  Format: {format}",
+    "done": "<b>{title}</b>\n<b>Size:</b> {size}\n<b>Mode:</b> #rdlp | <code>{format}</code>\n<b>Total Files:</b> 1",
+    "toast_expired": "Session expired.",
+    "toast_forbidden": "This menu belongs to another user.",
+    "toast_cancelled": "Cancelled.",
+    "toast_starting": "Starting download...",
+    "toast_starting_playlist": "Starting playlist download...",
+    "toast_starting_audio": "Starting audio download...",
+    "toast_starting_best_video": "Starting best video...",
+    "toast_starting_best_audio": "Starting best audio..."
+  },
+  "status": {
+    "empty": "No Active Tasks!\nEach user can get status for his tasks by adding <code>me</code> or <code>user_id</code> after cmd: <code>/status{suffix} me</code>\n\n<b>CPU:</b> {cpu} | <b>FREE:</b> {free}\n<b>RAM:</b> {ram} | <b>UPTIME:</b> {uptime}",
+    "empty_filtered": "No Active <b>{filter}</b> Tasks!\n\n",
+    "bar_filled": "●",
+    "bar_partials": "◔,◓,◒,◑,◐,◕,●",
+    "bar_empty": "○",
+    "item_header": "<b>{index}.{status}:</b> <code>{name}</code>\n",
+    "item_transfer": "{bar} {pct}%\n<b>Processed:</b> {processed} / {total}\n<b>Speed:</b> {speed} | <b>ETA:</b> {eta}\n",
+    "item_simple": "<b>Size:</b> {total}\n",
+    "item_gid": "<b>Engine:</b> {engine}\n<b>GID:</b> <code>{gid}</code>\n\n",
+    "page_info": "<b>Page:</b> {page}/{total_pages} | <b>Tasks:</b> {total_tasks} | <b>Step:</b> {step}\n",
+    "footer": "<b>CPU:</b> {cpu} | <b>FREE:</b> {free}\n<b>RAM:</b> {ram} | <b>UPTIME:</b> {uptime}",
+    "overview": "<b>DL:</b> {dl} | <b>UP:</b> {up} | <b>SD:</b> {sd} | <b>AR:</b> {ar}\n<b>EX:</b> {ex} | <b>SP:</b> {sp} | <b>QD:</b> {qd} | <b>QU:</b> {qu}\n<b>CL:</b> {cl} | <b>CK:</b> {ck} | <b>PA:</b> {pa} | <b>SV:</b> {sv}\n<b>CM:</b> {cm} | <b>FF:</b> {ff}\n\n<b>ODLS:</b> {dl_speed}/s\n<b>OULS:</b> {up_speed}/s\n<b>OSDS:</b> {seed_speed}/s"
+  },
+  "force": {
+    "started_both": "Task force-started from queue: <code>{name}</code>",
+    "started_dl": "Download queue bypassed for: <code>{name}</code>",
+    "started_up": "Upload queue bypassed for: <code>{name}</code>",
+    "toast_started": "Force started!"
+  },
+  "auth": {
+    "added": "Authorized: <code>{id}</code>",
+    "already": "Already Authorized: <code>{id}</code>",
+    "removed": "Unauthorized: <code>{id}</code>",
+    "from_env": "<code>{id}</code> is configured via <code>.env</code>; remove it there.",
+    "not_present": "Already Unauthorized: <code>{id}</code>"
+  },
+  "sudo": {
+    "added": "Promoted as Sudo: <code>{id}</code>",
+    "already": "Already Sudo: <code>{id}</code>",
+    "removed": "Demoted from Sudo: <code>{id}</code>",
+    "from_env": "<code>{id}</code> is configured via <code>.env</code>; remove it there.",
+    "not_present": "Already Not Sudo: <code>{id}</code>"
+  },
+  "restart": {
+    "confirm": "Are you sure you want to restart the bot?",
+    "restarting": "<i>Restarting...</i>",
+    "success": "<b>Restarted Successfully!</b>",
+    "cancelled": "Restart cancelled."
+  },
+  "cancel": {
+    "not_found": "GID: <code>{gid}</code> Not Found.",
+    "not_active": "This is not an active task!",
+    "usage": "Reply to an active Command message which was used to start the download or send <code>/cancel{suffix} GID</code> to cancel it!",
+    "not_for_you": "This task is not for you!",
+    "cancelling": "Cancelling: <code>{name}</code>",
+    "no_active_tasks": "No active tasks!",
+    "choose_tasks": "Choose tasks to cancel!",
+    "confirm_single": "Are you sure you want to cancel this task?",
+    "confirm_all": "Are you sure you want to cancel all <b>{filter}</b> tasks?",
+    "cancelled_count": "Cancelled <b>{count}</b> matching task(s).",
+    "toast_already_done": "Task already cancelled or finished!",
+    "toast_cancelling": "Cancelling...",
+    "label_downloading": "Downloading",
+    "label_uploading": "Uploading",
+    "label_queued_dl": "QueuedDl",
+    "label_queued_up": "QueuedUp",
+    "label_all": "All"
+  }
+}

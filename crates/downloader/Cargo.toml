@@ -1,0 +1,26 @@
+[package]
+name = "mltb-downloader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Media and native HTTPS download engines for mltb-rust."
+
+[lints]
+workspace = true
+
+[dependencies]
+librqbit.workspace = true
+mltb-core.workspace = true
+mltb-macros.workspace = true
+mltb-security.workspace = true
+rdlp.workspace = true
+reqwest.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+suppaftp.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true

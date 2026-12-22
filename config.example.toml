@@ -1,0 +1,16 @@
+# Example configuration reference (runtime currently loads environment variables / .env).
+[telegram]
+api_id = 0
+api_hash = ""
+bot_token = ""
+session_file = "bot.session"
+
+[access]
+owner_id = 0
+authorized_chats = []
+
+[commands]
+suffix = ""
+
+[logging]
+filter = "mltb_bot=info,mltb_commands=info,mltb_telegram=info"

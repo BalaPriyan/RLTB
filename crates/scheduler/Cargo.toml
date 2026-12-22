@@ -1,0 +1,15 @@
+[package]
+name = "mltb-scheduler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Authoritative task registry, status pagination, and cancellation for mltb-rust."
+
+[lints]
+workspace = true
+
+[dependencies]
+mltb-core.workspace = true
+mltb-macros.workspace = true
+tokio.workspace = true

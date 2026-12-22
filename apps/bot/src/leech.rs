@@ -1,0 +1,1278 @@
+//! `/leech` (alias `/l`) multi-backend, multi-link leecher matching Python's `mirror_leech.py`:
+//! - Bulk / multi-link (`-b`, `-b start:end`, multi-line URLs, replied `.txt` link list)
+//! - Direct link resolvers (Pixeldrain, GitHub blob, Dropbox, GDrive public, MediaFire)
+//! - `magnet:?` / `.torrent` URL / replied `.torrent` document → `librqbit`
+//! - `ftp://` / `ftps://` → `suppaftp` (`tokio-rustls-ring`)
+//! - `sftp://` → `russh` + `russh-sftp`
+//! - Replied Telegram media (video/document/audio/photo) → `grammers` streaming download
+//! - `http://` / `https://` → native `rust-http` engine
+//! - Per-task flags: `-n`, `-c`, `-au`, `-ap`, `-h`, `-doc`, `-med`, `-sp`, `-ses`, `-ns`, `-f`, `-fd`, `-fu`
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::Instant;
+
+use grammers_client::Client;
+use grammers_client::media::Media;
+use grammers_client::message::Message as GrMessage;
+use mltb_config::environment::parse_name_substitutions;
+use mltb_core::{escape_html, ui};
+use mltb_database::MongoDatabase;
+use mltb_downloader::common::{
+    format_bytes, is_ftp_url, is_magnet, is_sftp_url, is_torrent_url, validate_media_url,
+};
+use mltb_downloader::direct_links::resolve_direct_link;
+use mltb_downloader::ftp::{download_ftp, parse_ftp_url};
+use mltb_downloader::http::{
+    DEFAULT_CONNECTIONS, DownloadMode, HttpDownloadConfig, HttpDownloader,
+};
+use mltb_downloader::sftp::{download_sftp, parse_sftp_url};
+use mltb_downloader::torrent::{TorrentEngine, TorrentSource};
+use mltb_scheduler::{TaskRecord, TaskStatus};
+use mltb_security::redact_error;
+use mltb_telegram::html_message;
+use mltb_uploader::telegram::{UploadOptions, upload_file_with_progress};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::RwLock;
+use tracing::{info, warn};
+
+use crate::help_ui;
+use crate::settings_store::SettingsStore;
+use crate::status_ui::StatusUi;
+use crate::transfer_opts::{
+    QueueLimits, apply_name_substitute, apply_prefix, is_extension_allowed, split_file_if_needed,
+};
+
+const DOWNLOAD_ROOT: &str = "downloads";
+const MAX_BULK_LINKS: usize = 100;
+const BULK_ID_BASE: i32 = 1_000_000_000;
+static NEXT_BULK_TASK_ID: AtomicI32 = AtomicI32::new(BULK_ID_BASE);
+
+fn next_bulk_task_id() -> i32 {
+    let id = NEXT_BULK_TASK_ID.fetch_add(1, Ordering::Relaxed);
+    if id >= i32::MAX - 1024 {
+        NEXT_BULK_TASK_ID.store(BULK_ID_BASE, Ordering::Relaxed);
+    }
+    id
+}
+
+/// Parsed arguments for `/leech <url|magnet> [flags...]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeechArgs {
+    pub url: Option<String>,
+    pub custom_name: Option<String>,
+    pub connections: usize,
+    pub is_bulk: bool,
+    pub bulk_start: usize,
+    pub bulk_end: usize,
+    pub auth_user: Option<String>,
+    pub auth_pass: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub as_doc: bool,
+    pub as_med: bool,
+    pub split_size: Option<u64>,
+    pub split_ext_suffix: bool,
+    pub name_sub: Option<String>,
+    pub force_dl: bool,
+    pub force_up: bool,
+}
+
+/// Download backend chosen from the input target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeechBackend {
+    Http,
+    TorrentUrl,
+    TorrentFile,
+    Ftp,
+    Sftp,
+    TelegramMedia,
+}
+
+impl LeechBackend {
+    fn tool_name(self) -> &'static str {
+        match self {
+            Self::Http => "rust-http",
+            Self::TorrentUrl | Self::TorrentFile => "librqbit",
+            Self::Ftp => "rust-ftp",
+            Self::Sftp => "rust-sftp",
+            Self::TelegramMedia => "grammers",
+        }
+    }
+}
+
+fn is_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-n" | "-c"
+            | "-b"
+            | "-au"
+            | "-ap"
+            | "-h"
+            | "-doc"
+            | "-med"
+            | "-sp"
+            | "-ses"
+            | "-ns"
+            | "-f"
+            | "-fd"
+            | "-fu"
+    )
+}
+
+/// Parse Python-parity `/leech` arguments and flags.
+#[must_use]
+pub fn parse_leech_args(raw: &str) -> LeechArgs {
+    let mut out = LeechArgs {
+        connections: DEFAULT_CONNECTIONS,
+        ..LeechArgs::default()
+    };
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i] {
+            "-doc" => {
+                out.as_doc = true;
+                i += 1;
+            }
+            "-med" => {
+                out.as_med = true;
+                i += 1;
+            }
+            "-ses" => {
+                out.split_ext_suffix = true;
+                i += 1;
+            }
+            "-f" => {
+                out.force_dl = true;
+                out.force_up = true;
+                i += 1;
+            }
+            "-fd" => {
+                out.force_dl = true;
+                i += 1;
+            }
+            "-fu" => {
+                out.force_up = true;
+                i += 1;
+            }
+            "-b" => {
+                out.is_bulk = true;
+                if let Some(next) = tokens.get(i + 1)
+                    && !is_flag(next)
+                    && next.contains(':')
+                {
+                    let (s_str, e_str) = next.split_once(':').unwrap_or(("", ""));
+                    out.bulk_start = s_str.parse::<usize>().unwrap_or(0);
+                    out.bulk_end = e_str.parse::<usize>().unwrap_or(0);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "-c" if i + 1 < tokens.len() => {
+                if let Ok(n) = tokens[i + 1].parse::<usize>() {
+                    out.connections = n.clamp(1, 16);
+                }
+                i += 2;
+            }
+            "-sp" if i + 1 < tokens.len() => {
+                if let Ok(n) = tokens[i + 1].parse::<u64>() {
+                    out.split_size = Some(n);
+                }
+                i += 2;
+            }
+            "-au" if i + 1 < tokens.len() => {
+                out.auth_user = Some(tokens[i + 1].to_owned());
+                i += 2;
+            }
+            "-ap" if i + 1 < tokens.len() => {
+                out.auth_pass = Some(tokens[i + 1].to_owned());
+                i += 2;
+            }
+            "-n" | "-h" | "-ns" if i + 1 < tokens.len() => {
+                let flag = tokens[i];
+                let mut parts = Vec::new();
+                i += 1;
+                while i < tokens.len() && !is_flag(tokens[i]) {
+                    parts.push(tokens[i]);
+                    i += 1;
+                }
+                let joined = parts.join(" ").trim().to_owned();
+                if !joined.is_empty() {
+                    match flag {
+                        "-n" => out.custom_name = Some(joined),
+                        "-ns" => out.name_sub = Some(joined),
+                        "-h" => {
+                            for pair in joined.split('|') {
+                                if let Some((k, v)) = pair.split_once(':') {
+                                    let key = k.trim();
+                                    let val = v.trim();
+                                    if !key.is_empty() {
+                                        out.headers.push((key.to_owned(), val.to_owned()));
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            tok => {
+                if out.url.is_none() {
+                    out.url = Some(tok.to_owned());
+                }
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Extract valid links from multi-line text, applying optional 1-based `start:end` slice.
+#[must_use]
+pub fn extract_bulk_links(raw: &str, start: usize, end: usize) -> Vec<String> {
+    let all: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| {
+            l.starts_with("http://")
+                || l.starts_with("https://")
+                || is_magnet(l)
+                || is_ftp_url(l)
+                || is_sftp_url(l)
+        })
+        .map(str::to_owned)
+        .collect();
+    let s = start.saturating_sub(1).min(all.len());
+    let e = if end == 0 {
+        all.len()
+    } else {
+        end.min(all.len())
+    };
+    if s >= e {
+        return Vec::new();
+    }
+    all[s..e].iter().take(MAX_BULK_LINKS).cloned().collect()
+}
+
+fn encode_basic_auth(user: &str, pass: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let raw = format!("{user}:{pass}");
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    format!("Basic {out}")
+}
+
+fn classify_url(url: &str) -> Result<LeechBackend, String> {
+    if is_magnet(url) || is_torrent_url(url) {
+        Ok(LeechBackend::TorrentUrl)
+    } else if is_ftp_url(url) {
+        parse_ftp_url(url)
+            .map(|_| LeechBackend::Ftp)
+            .map_err(|e| e.to_string())
+    } else if is_sftp_url(url) {
+        parse_sftp_url(url)
+            .map(|_| LeechBackend::Sftp)
+            .map_err(|e| e.to_string())
+    } else {
+        validate_media_url(url)
+            .map(|_| LeechBackend::Http)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn task_message_link(chat_id: i64, mid: i32) -> Option<String> {
+    const SUPERGROUP_OFFSET: i64 = -1_000_000_000_000;
+    if chat_id < SUPERGROUP_OFFSET {
+        let internal_id = (-chat_id) - 1_000_000_000_000;
+        Some(format!("https://t.me/c/{internal_id}/{mid}"))
+    } else {
+        None
+    }
+}
+
+fn media_file_name(media: &Media) -> String {
+    match media {
+        Media::Document(doc) => doc.name().unwrap_or("telegram_file.bin").to_owned(),
+        Media::Photo(_) => "telegram_photo.jpg".to_owned(),
+        _ => "telegram_media.bin".to_owned(),
+    }
+}
+
+/// Shared manager executing `/leech` transfers across `rust-http`, `librqbit`, `rust-ftp`,
+/// `rust-sftp`, and Telegram media downloads.
+pub struct LeechManager {
+    http_client: reqwest::Client,
+    engine: HttpDownloader,
+    torrent_engine: Arc<TorrentEngine>,
+    status_ui: Arc<StatusUi>,
+    settings_store: Arc<SettingsStore>,
+    queues: QueueLimits,
+    db: Option<Arc<MongoDatabase>>,
+    known_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
+    secrets: Arc<[String]>,
+}
+
+impl LeechManager {
+    /// Create a new `/leech` manager with a dedicated high-throughput HTTP client
+    /// and a single shared `librqbit` torrent session.
+    pub fn new(
+        http: reqwest::Client,
+        status_ui: Arc<StatusUi>,
+        settings_store: Arc<SettingsStore>,
+        queues: QueueLimits,
+        db: Option<Arc<MongoDatabase>>,
+        secrets: Arc<[String]>,
+    ) -> Self {
+        Self {
+            http_client: http.clone(),
+            engine: HttpDownloader::new(http),
+            torrent_engine: Arc::new(TorrentEngine::new(
+                PathBuf::from(DOWNLOAD_ROOT).join(".rqbit_session"),
+            )),
+            status_ui,
+            settings_store,
+            queues,
+            db,
+            known_peers: RwLock::new(HashMap::new()),
+            secrets,
+        }
+    }
+
+    /// Cache a seen `PeerRef` so `LEECH_DUMP_CHAT` resolves cleanly.
+    pub async fn remember_peer(&self, chat_id: i64, peer: grammers_session::types::PeerRef) {
+        if chat_id != 0 {
+            self.known_peers.write().await.insert(chat_id, peer);
+        }
+    }
+
+    async fn read_replied_bytes(
+        client: &Client,
+        media: &Media,
+        limit_bytes: usize,
+        label: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut bytes = Vec::new();
+        let mut stream = client.iter_download(media);
+        while let Some(chunk) = stream
+            .next()
+            .await
+            .map_err(|e| format!("failed to download {label}: {e}"))?
+        {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > limit_bytes {
+                return Err(format!("{label} exceeds safety limit"));
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Handle `/leech` (alias `/l`) including `-b` bulk mode, multi-line URLs,
+    /// `.torrent` attachments, and replied Telegram media.
+    pub async fn handle_command(
+        self: Arc<Self>,
+        client: Client,
+        message: GrMessage,
+        raw_args: &str,
+        cmd_suffix: &str,
+    ) {
+        let lines: Vec<&str> = raw_args
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let first_line = lines.first().copied().unwrap_or("");
+        let base_args = parse_leech_args(first_line);
+
+        // Multi-link mode: either `-b` flag or multiple lines of URLs pasted in command.
+        if base_args.is_bulk || lines.len() > 1 {
+            let bulk_source = if lines.len() > 1 {
+                lines[1..].join("\n")
+            } else if let Ok(Some(replied)) = message.get_reply().await {
+                if let Some(Media::Document(doc)) = replied.media() {
+                    let name = doc.name().unwrap_or_default().to_ascii_lowercase();
+                    if name.ends_with(".txt") {
+                        match Self::read_replied_bytes(
+                            &client,
+                            &Media::Document(doc),
+                            2 * 1024 * 1024,
+                            ".txt bulk file",
+                        )
+                        .await
+                        {
+                            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                            Err(e) => {
+                                let _ = message.reply(html_message(&escape_html(&e))).await;
+                                return;
+                            }
+                        }
+                    } else {
+                        replied.text().to_owned()
+                    }
+                } else {
+                    replied.text().to_owned()
+                }
+            } else {
+                String::new()
+            };
+
+            let mut links =
+                extract_bulk_links(&bulk_source, base_args.bulk_start, base_args.bulk_end);
+            if let Some(first_url) = base_args
+                .url
+                .as_ref()
+                .filter(|u| lines.len() > 1 && classify_url(u).is_ok())
+            {
+                links.insert(0, first_url.clone());
+                links.truncate(MAX_BULK_LINKS);
+            }
+            if links.is_empty() {
+                let _ = message
+                    .reply(html_message(
+                        "No valid links found for bulk mode. Reply to a multi-line link message or <code>.txt</code> file with <code>/leech -b [start:end]</code>.",
+                    ))
+                    .await;
+                return;
+            }
+            let notice = format!(
+                "📦 Queued <b>{}</b> bulk leech task(s). Track them in /status.",
+                links.len()
+            );
+            let _ = message.reply(html_message(&notice)).await;
+            for link in links {
+                let mut child_args = base_args.clone();
+                child_args.url = Some(link);
+                child_args.custom_name = None;
+                child_args.is_bulk = false;
+                let this = Arc::clone(&self);
+                let cli = client.clone();
+                let msg = message.clone();
+                let task_mid = next_bulk_task_id();
+                tokio::spawn(async move {
+                    this.run_single(cli, msg, task_mid, child_args, None, None)
+                        .await;
+                });
+            }
+            return;
+        }
+
+        // Single-task mode: check URL arg, replied `.torrent`, replied media, or replied URL text.
+        let mut args = base_args;
+        let mut torrent_bytes: Option<(String, Vec<u8>)> = None;
+        let mut tg_media: Option<(String, Media)> = None;
+
+        if args.url.is_none()
+            && let Ok(Some(replied)) = message.get_reply().await
+        {
+            if let Some(media) = replied.media() {
+                if let Media::Document(doc) = &media
+                    && doc
+                        .name()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .ends_with(".torrent")
+                {
+                    let tname = doc.name().unwrap_or("upload.torrent").to_owned();
+                    match Self::read_replied_bytes(
+                        &client,
+                        &media,
+                        20 * 1024 * 1024,
+                        ".torrent file",
+                    )
+                    .await
+                    {
+                        Ok(bytes) => torrent_bytes = Some((tname, bytes)),
+                        Err(err) => {
+                            let _ = message.reply(html_message(&escape_html(&err))).await;
+                            return;
+                        }
+                    }
+                } else {
+                    let fname = args
+                        .custom_name
+                        .clone()
+                        .unwrap_or_else(|| media_file_name(&media));
+                    tg_media = Some((fname, media));
+                }
+            } else if let Some(first_line_reply) = replied.text().lines().next() {
+                let trimmed = first_line_reply.trim();
+                if !trimmed.is_empty() {
+                    args.url = Some(trimmed.to_owned());
+                }
+            }
+        }
+
+        if args.url.is_none() && torrent_bytes.is_none() && tg_media.is_none() {
+            help_ui::send_command_help(&message, "leech", cmd_suffix).await;
+            return;
+        }
+
+        let mid = message.id();
+        self.run_single(client, message, mid, args, torrent_bytes, tg_media)
+            .await;
+    }
+
+    async fn run_single(
+        self: Arc<Self>,
+        client: Client,
+        message: GrMessage,
+        task_id: i32,
+        args: LeechArgs,
+        torrent_bytes: Option<(String, Vec<u8>)>,
+        tg_media: Option<(String, Media)>,
+    ) {
+        let (backend, url_opt, label) = if let Some((tname, _)) = &torrent_bytes {
+            (LeechBackend::TorrentFile, None, tname.clone())
+        } else if let Some((mname, _)) = &tg_media {
+            (LeechBackend::TelegramMedia, None, mname.clone())
+        } else if let Some(raw_url) = args.url.clone() {
+            let backend = match classify_url(&raw_url) {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = message.reply(html_message(&escape_html(&err))).await;
+                    return;
+                }
+            };
+            let lbl = match backend {
+                LeechBackend::Ftp => parse_ftp_url(&raw_url)
+                    .map(|t| t.file_name)
+                    .unwrap_or_else(|_| "ftp_file".to_owned()),
+                LeechBackend::Sftp => parse_sftp_url(&raw_url)
+                    .map(|t| t.file_name)
+                    .unwrap_or_else(|_| "sftp_file".to_owned()),
+                LeechBackend::TorrentUrl => {
+                    if is_magnet(&raw_url) {
+                        "magnet-torrent".to_owned()
+                    } else {
+                        mltb_downloader::http::filename_from_url(&raw_url)
+                            .unwrap_or_else(|| "torrent".to_owned())
+                    }
+                }
+                _ => args.custom_name.clone().unwrap_or_else(|| {
+                    mltb_downloader::http::filename_from_url(&raw_url)
+                        .unwrap_or_else(|| "download.bin".to_owned())
+                }),
+            };
+            (backend, Some(raw_url), lbl)
+        } else {
+            return;
+        };
+
+        let Ok(Some(peer_ref)) = message.peer_ref().await else {
+            let _ = message.reply(ui().get("common.unknown_peer")).await;
+            return;
+        };
+
+        // Pre-flight disk check: require at least 512 MiB free before starting downloads.
+        const MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
+        if let Some(free) = mltb_telemetry::SystemStats::quick_status().await.disk_free
+            && free < MIN_FREE_BYTES
+        {
+            let text = format!(
+                "❌ Insufficient disk space (<code>{}</code> free, need at least <code>512.00MB</code>).",
+                format_bytes(free)
+            );
+            let _ = message.reply(html_message(&text)).await;
+            return;
+        }
+
+        // Build per-task secret list (bot secrets + Basic Auth / FTP / SFTP passwords).
+        let mut task_secrets: Vec<String> = self.secrets.iter().cloned().collect();
+        if let Some(ref p) = args.auth_pass
+            && !p.is_empty()
+        {
+            task_secrets.push(p.clone());
+        }
+        if let Some(ref u) = url_opt {
+            if backend == LeechBackend::Ftp
+                && let Ok(t) = parse_ftp_url(u)
+                && !t.password.is_empty()
+            {
+                task_secrets.push(t.password);
+            } else if backend == LeechBackend::Sftp
+                && let Ok(t) = parse_sftp_url(u)
+                && !t.password.is_empty()
+            {
+                task_secrets.push(t.password);
+            }
+        }
+        let task_secrets: Arc<[String]> = Arc::from(task_secrets);
+
+        let chat_id = message.peer_id().bot_api_dialog_id().unwrap_or(0);
+        let owner_uid = message.sender_id().and_then(|id| id.bot_api_dialog_id());
+        let gid = format!("d{task_id:x}");
+        let out_dir = PathBuf::from(DOWNLOAD_ROOT).join(&gid);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let initial_status = if !args.force_dl && self.queues.has_download_limit() {
+            TaskStatus::QueueDl
+        } else {
+            TaskStatus::Download
+        };
+        let task_rec = TaskRecord::new(
+            gid.clone(),
+            task_id,
+            chat_id,
+            owner_uid,
+            label,
+            backend.tool_name(),
+            initial_status,
+            Arc::clone(&cancelled),
+        );
+        if args.force_dl {
+            task_rec.force_dl.store(true, Ordering::Relaxed);
+        }
+        if args.force_up {
+            task_rec.force_up.store(true, Ordering::Relaxed);
+        }
+        let force_dl = Arc::clone(&task_rec.force_dl);
+        let force_dl_notify = Arc::clone(&task_rec.force_dl_notify);
+        let force_up = Arc::clone(&task_rec.force_up);
+        let force_up_notify = Arc::clone(&task_rec.force_up_notify);
+        self.status_ui.tasks.register(task_rec).await;
+
+        let mut effective = self.settings_store.effective_for_user(owner_uid).await;
+        if args.as_doc {
+            effective.as_document = true;
+        } else if args.as_med {
+            effective.as_document = false;
+        }
+        if let Some(sp) = args.split_size {
+            effective.leech_split_size = sp;
+        }
+        if args.split_ext_suffix {
+            effective.split_ext_suffix = true;
+        }
+        if let Some(ref ns) = args.name_sub {
+            effective.name_substitute = parse_name_substitutions(ns);
+        }
+
+        let incomplete_notifier = self.settings_store.incomplete_notifier().await;
+        let task_db_key = task_message_link(chat_id, task_id);
+        if incomplete_notifier
+            && let Some(db) = &self.db
+            && let Some(link) = &task_db_key
+        {
+            let tag = match owner_uid {
+                Some(uid) => format!("<a href='tg://user?id={uid}'>User {uid}</a>"),
+                None => "User".to_owned(),
+            };
+            if let Err(err) = db.add_incomplete_task(chat_id, link, &tag).await {
+                warn!(error = %err, "failed to record incomplete leech task in MongoDB");
+            }
+        }
+
+        self.status_ui
+            .send_or_replace_status(chat_id, false, &message)
+            .await;
+
+        let dl_permits = match self
+            .queues
+            .acquire_download(&cancelled, &force_dl, &force_dl_notify)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_error(&message, task_id, chat_id, &out_dir, &err.to_string())
+                    .await;
+                return;
+            }
+        };
+        if initial_status == TaskStatus::QueueDl {
+            self.status_ui
+                .tasks
+                .set_status(task_id, TaskStatus::Download, false)
+                .await;
+            self.status_ui.update_status(chat_id, true).await;
+        }
+
+        let prog_tasks = Arc::clone(&self.status_ui.tasks);
+        let prog_ui = Arc::clone(&self.status_ui);
+        let mut html_warning = false;
+
+        let (display_root_name, engine_badge, downloaded_files): (String, String, Vec<PathBuf>) =
+            match backend {
+                LeechBackend::Http => {
+                    let raw_url = url_opt.unwrap_or_default();
+                    let allow_private = mltb_security::allow_private_urls_from_env();
+                    let resolved =
+                        match resolve_direct_link(&self.http_client, &raw_url, allow_private).await
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                let clean = redact_error(&err, &task_secrets);
+                                self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
+                                    .await;
+                                return;
+                            }
+                        };
+                    let mut headers = args.headers.clone();
+                    if let Some(ref user) = args.auth_user {
+                        let pass = args.auth_pass.as_deref().unwrap_or("");
+                        headers.push(("Authorization".to_owned(), encode_basic_auth(user, pass)));
+                    }
+                    let cfg = HttpDownloadConfig {
+                        connections: args.connections,
+                        custom_name: args.custom_name.clone().or(resolved.suggested_name),
+                        headers,
+                        allow_private_urls: allow_private,
+                        ..HttpDownloadConfig::default()
+                    };
+                    match self
+                        .engine
+                        .download_to_dir(
+                            &resolved.url,
+                            &out_dir,
+                            &cfg,
+                            Arc::clone(&cancelled),
+                            move |p| {
+                                let tasks = Arc::clone(&prog_tasks);
+                                let ui = Arc::clone(&prog_ui);
+                                async move {
+                                    tasks
+                                        .update_progress(
+                                            task_id,
+                                            p.downloaded,
+                                            p.total,
+                                            p.speed_bps,
+                                            p.eta_secs.map(|s| s as f64),
+                                        )
+                                        .await;
+                                    ui.update_status(chat_id, false).await;
+                                }
+                            },
+                        )
+                        .await
+                    {
+                        Ok(d) => {
+                            let is_html = d
+                                .content_type
+                                .as_deref()
+                                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"));
+                            let user_wants_html = args
+                                .custom_name
+                                .as_deref()
+                                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".html"));
+                            html_warning = is_html && !user_wants_html;
+                            let mode_s = match d.mode {
+                                DownloadMode::SingleStream => "single".to_owned(),
+                                DownloadMode::Multipart { connections } => {
+                                    format!("{connections}x range")
+                                }
+                            };
+                            let label = if resolved.host_label == "direct" {
+                                format!("rust-http ({mode_s})")
+                            } else {
+                                format!("rust-http/{} ({mode_s})", resolved.host_label)
+                            };
+                            (d.file_name, label, vec![d.path])
+                        }
+                        Err(err) => {
+                            let clean = redact_error(&err, &task_secrets);
+                            self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                LeechBackend::TorrentUrl | LeechBackend::TorrentFile => {
+                    let source = if let Some((_, bytes)) = torrent_bytes {
+                        TorrentSource::Bytes(bytes)
+                    } else {
+                        TorrentSource::Url(url_opt.unwrap_or_default())
+                    };
+                    match self
+                        .torrent_engine
+                        .download(source, &out_dir, Arc::clone(&cancelled), move |p| {
+                            let tasks = Arc::clone(&prog_tasks);
+                            let ui = Arc::clone(&prog_ui);
+                            async move {
+                                tasks
+                                    .update_progress(
+                                        task_id,
+                                        p.downloaded,
+                                        p.total,
+                                        p.speed_bps,
+                                        p.eta_secs.map(|s| s as f64),
+                                    )
+                                    .await;
+                                ui.update_status(chat_id, false).await;
+                            }
+                        })
+                        .await
+                    {
+                        Ok(d) => (d.name, "librqbit".to_owned(), d.files),
+                        Err(err) => {
+                            let clean = redact_error(&err, &task_secrets);
+                            self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                LeechBackend::Ftp => {
+                    let url = url_opt.unwrap_or_default();
+                    match download_ftp(
+                        &url,
+                        &out_dir,
+                        args.custom_name.as_deref(),
+                        Arc::clone(&cancelled),
+                        move |p| {
+                            let tasks = Arc::clone(&prog_tasks);
+                            let ui = Arc::clone(&prog_ui);
+                            async move {
+                                tasks
+                                    .update_progress(
+                                        task_id,
+                                        p.downloaded,
+                                        p.total,
+                                        p.speed_bps,
+                                        p.eta_secs.map(|s| s as f64),
+                                    )
+                                    .await;
+                                ui.update_status(chat_id, false).await;
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok(d) => (d.file_name, "rust-ftp".to_owned(), vec![d.path]),
+                        Err(err) => {
+                            let clean = redact_error(&err, &task_secrets);
+                            self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                LeechBackend::Sftp => {
+                    let url = url_opt.unwrap_or_default();
+                    match download_sftp(
+                        &url,
+                        &out_dir,
+                        args.custom_name.as_deref(),
+                        Arc::clone(&cancelled),
+                        move |p| {
+                            let tasks = Arc::clone(&prog_tasks);
+                            let ui = Arc::clone(&prog_ui);
+                            async move {
+                                tasks
+                                    .update_progress(
+                                        task_id,
+                                        p.downloaded,
+                                        p.total,
+                                        p.speed_bps,
+                                        p.eta_secs.map(|s| s as f64),
+                                    )
+                                    .await;
+                                ui.update_status(chat_id, false).await;
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok(d) => (d.file_name, "rust-sftp".to_owned(), vec![d.path]),
+                        Err(err) => {
+                            let clean = redact_error(&err, &task_secrets);
+                            self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
+                                .await;
+                            return;
+                        }
+                    }
+                }
+                LeechBackend::TelegramMedia => {
+                    let Some((fname, media)) = tg_media else {
+                        return;
+                    };
+                    let safe = mltb_downloader::http::sanitize_filename(&fname);
+                    let dest = out_dir.join(&safe);
+                    if let Err(err) = tokio::fs::create_dir_all(&out_dir).await {
+                        self.finish_error(&message, task_id, chat_id, &out_dir, &err.to_string())
+                            .await;
+                        return;
+                    }
+                    let total_opt = match &media {
+                        Media::Document(doc) => doc.size().and_then(|s| u64::try_from(s).ok()),
+                        _ => None,
+                    };
+                    let mut file = match tokio::fs::File::create(&dest).await {
+                        Ok(f) => f,
+                        Err(err) => {
+                            self.finish_error(
+                                &message,
+                                task_id,
+                                chat_id,
+                                &out_dir,
+                                &err.to_string(),
+                            )
+                            .await;
+                            return;
+                        }
+                    };
+                    let mut stream = client.iter_download(&media);
+                    let mut done = 0u64;
+                    let started = Instant::now();
+                    let mut last_emit = Instant::now();
+                    loop {
+                        if cancelled.load(Ordering::Relaxed) {
+                            drop(file);
+                            self.finish_error(
+                                &message,
+                                task_id,
+                                chat_id,
+                                &out_dir,
+                                "Stopped by User!",
+                            )
+                            .await;
+                            return;
+                        }
+                        match stream.next().await {
+                            Ok(Some(chunk)) => {
+                                if let Err(err) = file.write_all(&chunk).await {
+                                    self.finish_error(
+                                        &message,
+                                        task_id,
+                                        chat_id,
+                                        &out_dir,
+                                        &err.to_string(),
+                                    )
+                                    .await;
+                                    return;
+                                }
+                                done = done.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+                                if last_emit.elapsed() >= std::time::Duration::from_millis(500) {
+                                    let speed =
+                                        done as f64 / started.elapsed().as_secs_f64().max(0.001);
+                                    let eta = total_opt.and_then(|t| {
+                                        if speed > 1.0 && done < t {
+                                            Some((t - done) as f64 / speed)
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    prog_tasks
+                                        .update_progress(task_id, done, total_opt, speed, eta)
+                                        .await;
+                                    prog_ui.update_status(chat_id, false).await;
+                                    last_emit = Instant::now();
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                let clean = redact_error(&err, &task_secrets);
+                                self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
+                                    .await;
+                                return;
+                            }
+                        }
+                    }
+                    let _ = file.flush().await;
+                    (safe, "grammers-dl".to_owned(), vec![dest])
+                }
+            };
+        drop(dl_permits);
+
+        let allowed_files: Vec<PathBuf> = downloaded_files
+            .into_iter()
+            .filter(|p| {
+                is_extension_allowed(
+                    p,
+                    &effective.included_extensions,
+                    &effective.excluded_extensions,
+                )
+            })
+            .collect();
+        if allowed_files.is_empty() {
+            self.finish_error(
+                &message,
+                task_id,
+                chat_id,
+                &out_dir,
+                "no files left after extension filtering",
+            )
+            .await;
+            return;
+        }
+
+        let mut upload_queue: Vec<PathBuf> = Vec::new();
+        for fpath in &allowed_files {
+            match split_file_if_needed(
+                fpath,
+                &out_dir,
+                effective.leech_split_size,
+                effective.equal_splits,
+                effective.split_ext_suffix,
+            )
+            .await
+            {
+                Ok(parts) => upload_queue.extend(parts),
+                Err(err) => {
+                    self.finish_error(&message, task_id, chat_id, &out_dir, &err.to_string())
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        let target_peer = if effective.leech_dump_chat != 0 {
+            self.known_peers
+                .read()
+                .await
+                .get(&effective.leech_dump_chat)
+                .copied()
+                .unwrap_or(peer_ref)
+        } else {
+            peer_ref
+        };
+
+        if !args.force_up && self.queues.has_upload_limit() {
+            self.status_ui
+                .tasks
+                .set_status(task_id, TaskStatus::QueueUp, true)
+                .await;
+            self.status_ui.update_status(chat_id, true).await;
+        }
+        let _up_permits = match self
+            .queues
+            .acquire_upload(&cancelled, &force_up, &force_up_notify)
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_error(&message, task_id, chat_id, &out_dir, &err.to_string())
+                    .await;
+                return;
+            }
+        };
+
+        self.status_ui
+            .tasks
+            .set_status(task_id, TaskStatus::Upload, true)
+            .await;
+        self.status_ui.tasks.set_tool(task_id, "grammers").await;
+        self.status_ui.update_status(chat_id, true).await;
+
+        let total_parts = upload_queue.len();
+        let mut uploaded_bytes = 0u64;
+        let mut upload_err: Option<String> = None;
+        for (idx, part_path) in upload_queue.iter().enumerate() {
+            let part_base = part_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "download.bin".to_owned());
+            let final_name = apply_prefix(
+                &apply_name_substitute(&part_base, &effective.name_substitute),
+                &effective.leech_filename_prefix,
+            );
+            let part_size = tokio::fs::metadata(part_path)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let caption = if total_parts > 1 {
+                format!(
+                    "{final_name} ({}/{total_parts})\nSize: {}",
+                    idx + 1,
+                    format_bytes(part_size)
+                )
+            } else {
+                format!("{final_name}\nSize: {}", format_bytes(part_size))
+            };
+            let up_tasks = Arc::clone(&self.status_ui.tasks);
+            let up_ui = Arc::clone(&self.status_ui);
+            let opts = UploadOptions {
+                as_document: effective.as_document,
+                file_name: Some(final_name),
+            };
+            match upload_file_with_progress(
+                &client,
+                target_peer,
+                part_path,
+                &caption,
+                opts,
+                Arc::clone(&cancelled),
+                Arc::clone(&task_secrets),
+                move |p| {
+                    let tasks = Arc::clone(&up_tasks);
+                    let ui = Arc::clone(&up_ui);
+                    async move {
+                        tasks
+                            .update_progress(
+                                task_id,
+                                p.uploaded,
+                                Some(p.total),
+                                p.speed_bps,
+                                p.eta_secs,
+                            )
+                            .await;
+                        ui.update_status(chat_id, false).await;
+                    }
+                },
+            )
+            .await
+            {
+                Ok(n) => uploaded_bytes = uploaded_bytes.saturating_add(n),
+                Err(err) => {
+                    upload_err = Some(redact_error(&err, &task_secrets));
+                    break;
+                }
+            }
+        }
+
+        info!(
+            gid = %gid,
+            engine = %engine_badge,
+            files = total_parts,
+            uploaded_bytes,
+            "leech task completed"
+        );
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        self.status_ui.tasks.remove(task_id).await;
+        if incomplete_notifier
+            && let Some(db) = &self.db
+            && let Some(link) = &task_db_key
+        {
+            let _ = db.rm_complete_task(link).await;
+        }
+
+        let display_name = apply_prefix(
+            &apply_name_substitute(&display_root_name, &effective.name_substitute),
+            &effective.leech_filename_prefix,
+        );
+        match upload_err {
+            None => {
+                let warn_line = if html_warning {
+                    "\n<i>Note: Server returned text/html — if this is a share/video page, try /ytdl or a direct download URL.</i>"
+                } else {
+                    ""
+                };
+                let text = format!(
+                    "<b>{}</b>\n<b>Size:</b> {}\n<b>Engine:</b> <code>{}</code>\n<b>Total Files:</b> {total_parts}{warn_line}",
+                    escape_html(&display_name),
+                    format_bytes(uploaded_bytes),
+                    escape_html(&engine_badge),
+                );
+                let _ = message.reply(html_message(&text)).await;
+            }
+            Some(clean) => {
+                let text = ui().render("common.error_prefix", &[("error", &escape_html(&clean))]);
+                let _ = message.reply(html_message(&text)).await;
+            }
+        }
+        self.status_ui.cleanup_if_empty(chat_id).await;
+        self.status_ui.update_status(chat_id, true).await;
+    }
+
+    async fn finish_error(
+        &self,
+        cmd_msg: &GrMessage,
+        task_id: i32,
+        chat_id: i64,
+        out_dir: &PathBuf,
+        err: &str,
+    ) {
+        let _ = tokio::fs::remove_dir_all(out_dir).await;
+        self.status_ui.tasks.remove(task_id).await;
+        if self.settings_store.incomplete_notifier().await
+            && let Some(db) = &self.db
+            && let Some(link) = task_message_link(chat_id, task_id)
+        {
+            let _ = db.rm_complete_task(&link).await;
+        }
+        let text = ui().render("common.error_prefix", &[("error", &escape_html(err))]);
+        let _ = cmd_msg.reply(html_message(&text)).await;
+        self.status_ui.cleanup_if_empty(chat_id).await;
+        self.status_ui.update_status(chat_id, true).await;
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_leech_url_custom_name_connections_and_flags() {
+        let a = parse_leech_args(
+            "https://example.com/a.zip -n My Archive.zip -c 12 -au alice -ap secret -doc -sp 500000 -ses -f -h Referer: https://ex.com|X-A: 1",
+        );
+        assert_eq!(a.url.as_deref(), Some("https://example.com/a.zip"));
+        assert_eq!(a.custom_name.as_deref(), Some("My Archive.zip"));
+        assert_eq!(a.connections, 12);
+        assert_eq!(a.auth_user.as_deref(), Some("alice"));
+        assert_eq!(a.auth_pass.as_deref(), Some("secret"));
+        assert!(a.as_doc);
+        assert_eq!(a.split_size, Some(500_000));
+        assert!(a.split_ext_suffix);
+        assert!(a.force_dl && a.force_up);
+        assert_eq!(a.headers.len(), 2);
+
+        let b = parse_leech_args("-b 2:4");
+        assert!(b.is_bulk);
+        assert_eq!((b.bulk_start, b.bulk_end), (2, 4));
+    }
+
+    #[test]
+    fn extracts_and_slices_bulk_links() {
+        let raw = "# comment\nhttps://a.com/1.zip\nnot a link\nhttps://b.com/2.zip\nmagnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862\nftp://host/3.bin";
+        let all = extract_bulk_links(raw, 0, 0);
+        assert_eq!(all.len(), 4);
+        let slice = extract_bulk_links(raw, 2, 3);
+        assert_eq!(slice.len(), 2);
+        assert_eq!(slice[0], "https://b.com/2.zip");
+    }
+
+    #[test]
+    fn encodes_basic_auth_correctly() {
+        assert_eq!(
+            encode_basic_auth("Aladdin", "open sesame"),
+            "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+        );
+    }
+
+    #[test]
+    fn routes_all_supported_schemes() {
+        assert_eq!(
+            classify_url("https://example.com/a.zip").unwrap(),
+            LeechBackend::Http
+        );
+        assert_eq!(
+            classify_url("magnet:?xt=urn:btih:cab507494d02ebb1178b38f2e9d7be299c86b862").unwrap(),
+            LeechBackend::TorrentUrl
+        );
+        assert_eq!(
+            classify_url("https://example.com/linux.torrent").unwrap(),
+            LeechBackend::TorrentUrl
+        );
+        assert_eq!(
+            classify_url("ftp://user:pass@host/file.bin").unwrap(),
+            LeechBackend::Ftp
+        );
+        assert_eq!(
+            classify_url("ftps://host/file.bin").unwrap(),
+            LeechBackend::Ftp
+        );
+        assert_eq!(
+            classify_url("sftp://user:pass@host/file.bin").unwrap(),
+            LeechBackend::Sftp
+        );
+    }
+}

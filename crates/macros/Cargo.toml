@@ -1,0 +1,10 @@
+[package]
+name = "mltb-macros"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Organized, tested user-defined declarative macros for mltb-rust."
+
+[lints]
+workspace = true

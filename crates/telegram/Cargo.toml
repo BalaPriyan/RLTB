@@ -1,0 +1,19 @@
+[package]
+name = "mltb-telegram"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native Telegram MTProto adapter built on grammers 0.12 for mltb-rust."
+
+[lints]
+workspace = true
+
+[dependencies]
+grammers-client.workspace = true
+grammers-mtsender.workspace = true
+grammers-session.workspace = true
+mltb-core.workspace = true
+mltb-security.workspace = true
+tokio.workspace = true
+tracing.workspace = true

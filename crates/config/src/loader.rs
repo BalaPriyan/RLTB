@@ -1,0 +1,153 @@
+//! Typed runtime configuration loaded from environment variables (or `.env`).
+
+use std::collections::HashSet;
+
+use mltb_core::BotError;
+use mltb_core::constants::DEFAULT_SESSION_FILE;
+use mltb_macros::{optional_env, parse_env, require_env, require_parsed_env};
+use mltb_security::AccessPolicy;
+
+use crate::environment::NameSubRule;
+use crate::{environment, validation};
+
+/// Default status progress refresh interval in seconds.
+pub const DEFAULT_STATUS_UPDATE_INTERVAL: u64 = 3;
+
+/// Default number of tasks shown per `/status` page.
+pub const DEFAULT_STATUS_LIMIT: usize = 4;
+
+/// Default MongoDB database name matching Python's `Config.DATABASE_NAME`.
+pub const DEFAULT_DATABASE_NAME: &str = "mltb";
+
+/// Default RSS polling delay in seconds matching Python's `Config.RSS_DELAY`.
+pub const DEFAULT_RSS_DELAY: u64 = 600;
+
+/// Default log file path served by `/log`.
+pub const DEFAULT_LOG_FILE: &str = "log.txt";
+
+/// Runtime configuration shared across `mltb-bot`.
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Telegram API ID from `https://my.telegram.org`.
+    pub telegram_api: i32,
+    /// Telegram API Hash from `https://my.telegram.org`.
+    pub telegram_hash: String,
+    /// Telegram Bot token from `@BotFather`.
+    pub bot_token: String,
+    /// SQLite session file path for MTProto auth & update state.
+    pub session_file: String,
+    /// Owner, sudo, and authorized chat access policy.
+    pub access: AccessPolicy,
+    /// Optional command suffix (matches `CMD_SUFFIX` in the reference bot).
+    pub cmd_suffix: String,
+    /// Shared `/status` refresh interval in seconds (`1..=60`).
+    pub status_update_interval: u64,
+    /// Number of tasks displayed per `/status` page (`1..=20`).
+    pub status_limit: usize,
+    /// Path to the log file sent by `/log`.
+    pub log_file: String,
+    /// Upload videos as generic documents instead of streamable media.
+    pub as_document: bool,
+    /// Optional prefix prepended to uploaded filenames/captions.
+    pub leech_filename_prefix: String,
+    /// Optional numeric dump chat ID for uploaded files (`0` = same chat).
+    pub leech_dump_chat: i64,
+    /// Optional maximum split size in bytes (`0` = disabled).
+    pub leech_split_size: u64,
+    /// Split oversized files into equal-sized parts when `true`.
+    pub equal_splits: bool,
+    /// Use `name.ext.001` naming instead of `name.part001.ext` when `true`.
+    pub split_ext_suffix: bool,
+    /// Lowercase extensions (no dots) excluded from upload.
+    pub excluded_extensions: HashSet<String>,
+    /// Lowercase extensions (no dots) allowed for upload (empty = allow all).
+    pub included_extensions: HashSet<String>,
+    /// Literal filename substitution rules parsed from `NAME_SUBSTITUTE`.
+    pub name_substitute: Vec<NameSubRule>,
+    /// Max concurrent active transfers (`0` = unlimited).
+    pub queue_all: usize,
+    /// Max concurrent downloads (`0` = unlimited).
+    pub queue_download: usize,
+    /// Max concurrent uploads (`0` = unlimited).
+    pub queue_upload: usize,
+    /// Optional MongoDB connection URI (`DATABASE_URL`).
+    pub database_url: String,
+    /// MongoDB database name (`DATABASE_NAME`, default `"mltb"`).
+    pub database_name: String,
+    /// Notify chats about incomplete tasks on restart when MongoDB is connected.
+    pub incomplete_task_notifier: bool,
+    /// Interval in seconds between background RSS polls (`RSS_DELAY`, min 60s).
+    pub rss_delay: u64,
+    /// Optional numeric chat ID where RSS updates are posted (`0` = subscriber chat).
+    pub rss_chat: i64,
+}
+
+impl Config {
+    /// Load and validate configuration from process environment variables.
+    pub fn from_env() -> Result<Self, BotError> {
+        let status_update_interval = parse_env!(
+            "STATUS_UPDATE_INTERVAL",
+            u64,
+            DEFAULT_STATUS_UPDATE_INTERVAL,
+            BotError::Config
+        )?
+        .clamp(1, 60);
+
+        let status_limit = parse_env!(
+            "STATUS_LIMIT",
+            usize,
+            DEFAULT_STATUS_LIMIT,
+            BotError::Config
+        )?
+        .clamp(1, 20);
+
+        let excluded_raw = optional_env!("EXCLUDED_EXTENSIONS", "");
+        let included_raw = optional_env!("INCLUDED_EXTENSIONS", "");
+        let sub_raw = optional_env!("NAME_SUBSTITUTE", "");
+
+        let config = Self {
+            telegram_api: require_parsed_env!("TELEGRAM_API", i32, BotError::Config)?,
+            telegram_hash: require_env!("TELEGRAM_HASH", BotError::Config)?,
+            bot_token: require_env!("BOT_TOKEN", BotError::Config)?,
+            session_file: optional_env!("SESSION_FILE", DEFAULT_SESSION_FILE),
+            access: AccessPolicy {
+                owner_id: parse_env!("OWNER_ID", i64, 0, BotError::Config)?,
+                sudo_users: environment::sudo_users_from_env()?,
+                authorized_chats: environment::authorized_chats_from_env()?,
+            },
+            cmd_suffix: optional_env!("CMD_SUFFIX", ""),
+            status_update_interval,
+            status_limit,
+            log_file: optional_env!("LOG_FILE", DEFAULT_LOG_FILE),
+            as_document: environment::bool_from_env("AS_DOCUMENT", false)?,
+            leech_filename_prefix: optional_env!("LEECH_FILENAME_PREFIX", ""),
+            leech_dump_chat: parse_env!("LEECH_DUMP_CHAT", i64, 0, BotError::Config)?,
+            leech_split_size: parse_env!("LEECH_SPLIT_SIZE", u64, 0, BotError::Config)?,
+            equal_splits: environment::bool_from_env("EQUAL_SPLITS", false)?,
+            split_ext_suffix: environment::bool_from_env("SPLIT_EXT_SUFFIX", false)?,
+            excluded_extensions: environment::parse_extensions(&excluded_raw),
+            included_extensions: environment::parse_extensions(&included_raw),
+            name_substitute: environment::parse_name_substitutions(&sub_raw),
+            queue_all: parse_env!("QUEUE_ALL", usize, 0, BotError::Config)?,
+            queue_download: parse_env!("QUEUE_DOWNLOAD", usize, 0, BotError::Config)?,
+            queue_upload: parse_env!("QUEUE_UPLOAD", usize, 0, BotError::Config)?,
+            database_url: optional_env!("DATABASE_URL", ""),
+            database_name: optional_env!("DATABASE_NAME", DEFAULT_DATABASE_NAME),
+            incomplete_task_notifier: environment::bool_from_env(
+                "INCOMPLETE_TASK_NOTIFIER",
+                false,
+            )?,
+            rss_delay: parse_env!("RSS_DELAY", u64, DEFAULT_RSS_DELAY, BotError::Config)?
+                .clamp(60, 86_400),
+            rss_chat: parse_env!("RSS_CHAT", i64, 0, BotError::Config)?,
+        };
+        validation::validate(&config)?;
+        Ok(config)
+    }
+
+    /// Delegate authorization checks to [`AccessPolicy::is_authorized`].
+    #[must_use]
+    pub fn is_authorized(&self, user_id: Option<i64>, chat_id: i64) -> bool {
+        self.access.is_authorized(user_id, chat_id)
+    }
+}

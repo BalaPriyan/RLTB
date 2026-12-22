@@ -1,0 +1,37 @@
+[package]
+name = "mltb-bot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Executable entrypoint for the standalone Rust Telegram MTProto bot."
+
+[[bin]]
+name = "mltb-bot"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+dotenvy.workspace = true
+grammers-client.workspace = true
+grammers-mtsender.workspace = true
+grammers-session.workspace = true
+mltb-commands.workspace = true
+mltb-config.workspace = true
+mltb-core.workspace = true
+mltb-database.workspace = true
+mltb-downloader.workspace = true
+mltb-macros.workspace = true
+mltb-scheduler.workspace = true
+mltb-security.workspace = true
+mltb-telegram.workspace = true
+mltb-telemetry.workspace = true
+mltb-uploader.workspace = true
+rdlp.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
