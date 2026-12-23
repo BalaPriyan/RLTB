@@ -80,6 +80,8 @@ pub struct Config {
     pub rss_delay: u64,
     /// Optional numeric chat ID where RSS updates are posted (`0` = subscriber chat).
     pub rss_chat: i64,
+    /// Explicit opt-in enabling the owner-only `/shell` command (`ENABLE_SHELL`, default `false`).
+    pub enable_shell: bool,
 }
 
 impl Config {
@@ -141,6 +143,7 @@ impl Config {
             rss_delay: parse_env!("RSS_DELAY", u64, DEFAULT_RSS_DELAY, BotError::Config)?
                 .clamp(60, 86_400),
             rss_chat: parse_env!("RSS_CHAT", i64, 0, BotError::Config)?,
+            enable_shell: environment::bool_from_env("ENABLE_SHELL", false)?,
         };
         validation::validate(&config)?;
         Ok(config)

@@ -63,6 +63,7 @@ mod tests {
             incomplete_task_notifier: false,
             rss_delay: 600,
             rss_chat: 0,
+            enable_shell: false,
         }
     }
 

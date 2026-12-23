@@ -5,6 +5,7 @@
 
 use std::io::Cursor;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +19,7 @@ use mltb_scheduler::{format_bytes, format_progress_bar};
 use mltb_security::{AccessPolicy, redact_error};
 use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
 use mltb_telemetry::SystemStats;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -30,6 +32,9 @@ const DOWNLOAD_ROOT: &str = "downloads";
 
 /// Maximum execution time for `/shell` commands.
 const SHELL_TIMEOUT_SECS: u64 = 30;
+
+/// Maximum bytes retained per stream (`stdout` / `stderr`) from `/shell`.
+const SHELL_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Switch to document upload when `/shell` output exceeds this byte length.
 const SHELL_INLINE_LIMIT: usize = 3000;
@@ -383,13 +388,165 @@ fn tail_utf8(input: &str, max_bytes: usize) -> &str {
     &input[start..]
 }
 
-/// Handle `/shell <command>` — strictly restricted to the configured `OWNER_ID`.
+const SHELL_STRIPPED_ENV_VARS: &[&str] = &[
+    "BOT_TOKEN",
+    "TELEGRAM_HASH",
+    "TELEGRAM_API",
+    "DATABASE_URL",
+    "USER_SESSION_STRING",
+    "SFTP_KNOWN_HOSTS",
+];
+
+fn is_secret_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    SHELL_STRIPPED_ENV_VARS.contains(&upper.as_str())
+        || upper.contains("TOKEN")
+        || upper.contains("SECRET")
+        || upper.contains("PASSWORD")
+        || upper.contains("API_KEY")
+        || upper.ends_with("_HASH")
+}
+
+struct ShellOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+enum ShellExecError {
+    Spawn(std::io::Error),
+    TimedOut,
+}
+
+async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = reader.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        if out.len() < max_bytes {
+            let take = (max_bytes - out.len()).min(n);
+            out.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    (out, truncated)
+}
+
+async fn kill_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        let target = format!("-{pid}");
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &target])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(windows)]
+    {
+        let pid_s = pid.to_string();
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid_s])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+}
+
+async fn run_shell_command(
+    cmd: &str,
+    timeout_dur: Duration,
+    max_bytes: usize,
+) -> Result<ShellOutput, ShellExecError> {
+    let mut command = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", cmd]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", cmd]);
+        c
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    for (k, _) in std::env::vars_os() {
+        if let Some(name) = k.to_str()
+            && is_secret_env_key(name)
+        {
+            command.env_remove(name);
+        }
+    }
+
+    let mut child = command.spawn().map_err(ShellExecError::Spawn)?;
+    let child_pid = child.id();
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|s| tokio::spawn(read_capped(s, max_bytes)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|s| tokio::spawn(read_capped(s, max_bytes)));
+
+    if timeout(timeout_dur, child.wait()).await.is_err() {
+        kill_process_tree(child_pid).await;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if let Some(t) = stdout_task {
+            t.abort();
+        }
+        if let Some(t) = stderr_task {
+            t.abort();
+        }
+        return Err(ShellExecError::TimedOut);
+    }
+
+    let (stdout, stdout_truncated) = match stdout_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => (Vec::new(), false),
+    };
+    let (stderr, stderr_truncated) = match stderr_task {
+        Some(t) => t.await.unwrap_or_default(),
+        None => (Vec::new(), false),
+    };
+    Ok(ShellOutput {
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+/// Handle `/shell <command>` — strictly restricted to the configured `OWNER_ID`
+/// and gated behind `ENABLE_SHELL=true`.
 pub async fn handle_shell(
     client: &Client,
     message: &GrMessage,
     args: &str,
     access: &AccessPolicy,
     cmd_suffix: &str,
+    enable_shell: bool,
     secrets: &[String],
 ) {
     let tpl = ui();
@@ -400,6 +557,14 @@ pub async fn handle_shell(
             .await;
         return;
     }
+    if !enable_shell {
+        let _ = message
+            .reply(html_message(
+                "⚠️ <code>/shell</code> is disabled (set <code>ENABLE_SHELL=true</code> to enable).",
+            ))
+            .await;
+        return;
+    }
 
     let cmd = args.trim();
     if cmd.is_empty() {
@@ -407,25 +572,21 @@ pub async fn handle_shell(
         return;
     }
 
-    let mut command = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", cmd]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", cmd]);
-        c
-    };
-
-    let output = match timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), command.output()).await {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => {
+    let output = match run_shell_command(
+        cmd,
+        Duration::from_secs(SHELL_TIMEOUT_SECS),
+        SHELL_MAX_OUTPUT_BYTES,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(ShellExecError::Spawn(err)) => {
             let clean = escape_html(&redact_error(&err, secrets));
             let text = tpl.render("common.error_prefix", &[("error", &clean)]);
             let _ = message.reply(html_message(&text)).await;
             return;
         }
-        Err(_) => {
+        Err(ShellExecError::TimedOut) => {
             let secs_s = SHELL_TIMEOUT_SECS.to_string();
             let text = tpl.render("shell.timeout", &[("secs", &secs_s)]);
             let _ = message.reply(html_message(&text)).await;
@@ -435,8 +596,14 @@ pub async fn handle_shell(
 
     let stdout_raw = String::from_utf8_lossy(&output.stdout);
     let stderr_raw = String::from_utf8_lossy(&output.stderr);
-    let stdout = redact_error(&stdout_raw, secrets);
-    let stderr = redact_error(&stderr_raw, secrets);
+    let mut stdout = redact_error(&stdout_raw, secrets);
+    let mut stderr = redact_error(&stderr_raw, secrets);
+    if output.stdout_truncated {
+        stdout.push_str("\n... [truncated]");
+    }
+    if output.stderr_truncated {
+        stderr.push_str("\n... [truncated]");
+    }
 
     let mut plain_for_file = String::new();
     let mut html_reply = String::new();
@@ -832,5 +999,77 @@ mod tests {
         let text = "a🎬b";
         // "🎬" is 4 bytes; slicing from byte 2 lands mid-emoji and advances safely.
         assert_eq!(tail_utf8(text, 3), "b");
+    }
+
+    #[test]
+    fn identifies_secret_env_keys_to_strip() {
+        for key in [
+            "BOT_TOKEN",
+            "TELEGRAM_HASH",
+            "TELEGRAM_API",
+            "DATABASE_URL",
+            "USER_SESSION_STRING",
+            "SFTP_KNOWN_HOSTS",
+            "MY_API_KEY",
+            "DB_PASSWORD",
+            "CUSTOM_SECRET",
+        ] {
+            assert!(is_secret_env_key(key), "expected secret key: {key}");
+        }
+        for safe in ["PATH", "HOME", "TEMP", "USERPROFILE", "RUST_LOG"] {
+            assert!(!is_secret_env_key(safe), "expected safe key: {safe}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_shell_command_caps_output() {
+        let cmd = if cfg!(windows) {
+            "for /L %i in (1,1,200) do @echo AAAAAAAAAAAAAAAA"
+        } else {
+            "head -c 4096 /dev/zero | tr '\\0' 'A'"
+        };
+        let out = run_shell_command(cmd, Duration::from_secs(10), 1024)
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(out.stdout.len(), 1024);
+        assert!(out.stdout_truncated);
+        assert!(!out.stderr_truncated);
+    }
+
+    #[tokio::test]
+    async fn run_shell_command_kills_timed_out_child_tree() {
+        let marker =
+            std::env::temp_dir().join(format!("mltb_shell_timeout_{}.txt", std::process::id()));
+        let _ = tokio::fs::remove_file(&marker).await;
+        let marker_str = marker.to_string_lossy().into_owned();
+        let cmd = if cfg!(windows) {
+            format!("for /L %i in (1,1,100) do @(echo x>>{marker_str} & ping -n 2 127.0.0.1 >nul)")
+        } else {
+            format!("sh -c 'while true; do echo x >> \"{marker_str}\"; sleep 0.1; done'")
+        };
+
+        let res =
+            run_shell_command(&cmd, Duration::from_millis(1200), SHELL_MAX_OUTPUT_BYTES).await;
+        assert!(matches!(res, Err(ShellExecError::TimedOut)));
+
+        // Allow any in-flight flush to settle, confirm the child actually ran,
+        // and verify no further writes occur after tree/group termination.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let size_after_kill = tokio::fs::metadata(&marker)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(size_after_kill > 0, "child process never wrote marker file");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let size_later = tokio::fs::metadata(&marker)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let _ = tokio::fs::remove_file(&marker).await;
+        assert_eq!(
+            size_after_kill, size_later,
+            "timed-out child process kept writing after kill ({size_after_kill} -> {size_later})"
+        );
     }
 }

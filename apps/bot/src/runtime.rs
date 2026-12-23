@@ -44,6 +44,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
         ytdl,
         http,
         log_file,
+        enable_shell,
         secrets,
     } = boot;
 
@@ -267,6 +268,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                                 &args,
                                                 &access,
                                                 &ctx.cmd_suffix,
+                                                enable_shell,
                                                 &secrets,
                                             )
                                             .await;
@@ -408,6 +410,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                     cmd.args,
                                     &access,
                                     &ctx.cmd_suffix,
+                                    enable_shell,
                                     &secrets,
                                 )
                                 .await;

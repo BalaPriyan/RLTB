@@ -52,6 +52,7 @@ pub struct Bootstrapped {
     pub ytdl: Arc<YtdlManager>,
     pub http: reqwest::Client,
     pub log_file: String,
+    pub enable_shell: bool,
     pub secrets: Arc<[String]>,
 }
 
@@ -382,6 +383,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         ytdl,
         http,
         log_file: config.log_file,
+        enable_shell: config.enable_shell,
         secrets,
     })
 }
@@ -457,6 +459,7 @@ mod tests {
             incomplete_task_notifier: false,
             rss_delay: 600,
             rss_chat: 0,
+            enable_shell: false,
         }
     }
 
