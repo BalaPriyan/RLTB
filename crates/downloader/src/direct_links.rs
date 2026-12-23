@@ -61,28 +61,56 @@ pub async fn resolve_direct_link(
         });
     }
 
-    // MediaFire share page -> fetch HTML & extract direct `download*.mediafire.com` link
-    if lower.contains("mediafire.com/file/") || lower.contains("mediafire.com/?") {
+    // MediaFire share page -> fetch HTML & extract direct download link
+    if is_mediafire_share_url(&lower) {
         mltb_security::ensure_public_url(trimmed, 443, allow_private)
             .await
             .map_err(BotError::Download)?;
         let resp = client
             .get(trimmed)
-            .header("User-Agent", "Mozilla/5.0 (compatible; mltb-rust/0.20)")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            )
+            .header(
+                "Accept",
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header("Accept-Language", "en-US,en;q=0.9")
             .send()
             .await
             .map_err(|e| BotError::Download(format!("MediaFire lookup failed: {e}")))?;
         mltb_security::ensure_public_url(resp.url().as_str(), 443, allow_private)
             .await
             .map_err(BotError::Download)?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(BotError::Download(format!(
+                "MediaFire returned HTTP {status} (file may be removed, rate-limited, or challenged)"
+            )));
+        }
         let html = resp
             .text()
             .await
             .map_err(|e| BotError::Download(format!("MediaFire body read failed: {e}")))?;
         let direct = extract_mediafire_direct_url(&html).ok_or_else(|| {
-            BotError::Download(
-                "Could not extract direct MediaFire link (file may be removed or protected)".into(),
-            )
+            if has_password_prompt_div(&html) {
+                BotError::Download(
+                    "MediaFire link is password-protected (not supported yet)".into(),
+                )
+            } else if html.contains("cf-browser-verification")
+                || html.contains("Just a moment...")
+                || html.contains("challenge-platform")
+            {
+                BotError::Download(
+                    "MediaFire blocked the request with a bot challenge (HTTP 200)".into(),
+                )
+            } else {
+                BotError::Download(format!(
+                    "Could not extract direct MediaFire link (file may be removed or protected; html={}B)",
+                    html.len()
+                ))
+            }
         })?;
         return Ok(ResolvedDirectLink {
             url: direct,
@@ -169,10 +197,61 @@ pub fn extract_gdrive_file_id(url: &str) -> Option<&str> {
     None
 }
 
-/// Extract direct `https://download*.mediafire.com/...` URL from a MediaFire share page HTML.
+fn has_password_prompt_div(html: &str) -> bool {
+    // Only match an actual `<div ... class="passwordPrompt" ...>` element,
+    // not CSS rules (`.passwordPrompt { ... }`) or JS strings embedded in normal pages.
+    let mut rest = html;
+    while let Some(pos) = rest.find("passwordPrompt") {
+        let before = &rest[..pos];
+        if let Some(tag_start) = before.rfind("<div") {
+            let between = &before[tag_start..];
+            if !between.contains('>') && between.contains("class=") {
+                return true;
+            }
+        }
+        rest = &rest[pos + "passwordPrompt".len()..];
+    }
+    false
+}
+
+fn is_mediafire_share_url(lower: &str) -> bool {
+    if let Some((_, rest)) = lower.split_once("://")
+        && let Some(host) = rest.split(['/', '?', '#']).next()
+        && host.starts_with("download")
+        && host.ends_with(".mediafire.com")
+    {
+        return false;
+    }
+    lower.contains("mediafire.com/file/")
+        || lower.contains("mediafire.com/file_premium/")
+        || lower.contains("mediafire.com/download/")
+        || lower.contains("mediafire.com/?")
+}
+
+/// Extract the direct download URL from a MediaFire share page HTML.
+///
+/// Matches Python's `mediafire.py` strategies in order:
+/// 1. Base64-encoded `data-scrambled-url` attribute on the download button.
+/// 2. `href` on `<a ... id="downloadButton">` or `<a ... aria-label="Download file">`.
+/// 3. Literal `http(s)://download*.mediafire.com/...` URL anywhere in the HTML.
 #[must_use]
 pub fn extract_mediafire_direct_url(html: &str) -> Option<String> {
-    for prefix in ["https://download", "http://download"] {
+    if let Some(scrambled) = extract_attr_in_anchor(html, "downloadButton", "data-scrambled-url")
+        && let Some(decoded) = decode_base64_utf8(&scrambled)
+        && let Some(url) = normalize_http_url(&decoded)
+    {
+        return Some(url);
+    }
+
+    for marker in ["aria-label=\"Download file\"", "id=\"downloadButton\""] {
+        if let Some(href) = extract_attr_in_anchor(html, marker, "href")
+            && let Some(url) = normalize_http_url(&href)
+        {
+            return Some(url);
+        }
+    }
+
+    for prefix in ["https://download", "http://download", "//download"] {
         let mut rest = html;
         while let Some(pos) = rest.find(prefix) {
             let slice = &rest[pos..];
@@ -180,13 +259,73 @@ pub fn extract_mediafire_direct_url(html: &str) -> Option<String> {
                 .find(['"', '\'', '<', '>', ' ', '\n', '\r'])
                 .unwrap_or(slice.len());
             let candidate = &slice[..end];
-            if candidate.contains(".mediafire.com/") {
-                return Some(candidate.replace("&amp;", "&"));
+            if candidate.contains(".mediafire.com/")
+                && let Some(url) = normalize_http_url(candidate)
+            {
+                return Some(url);
             }
             rest = &slice[prefix.len()..];
         }
     }
     None
+}
+
+fn extract_attr_in_anchor(html: &str, marker: &str, attr_name: &str) -> Option<String> {
+    let marker_pos = html.find(marker)?;
+    let tag_start = html[..marker_pos].rfind("<a")?;
+    let tag_end_rel = html[marker_pos..].find('>')?;
+    let tag = &html[tag_start..marker_pos + tag_end_rel + 1];
+    let needle = format!("{attr_name}=\"");
+    if let Some(pos) = tag.find(&needle) {
+        let val_start = pos + needle.len();
+        let val_end = tag[val_start..].find('"')?;
+        return Some(tag[val_start..val_start + val_end].to_owned());
+    }
+    let needle_sq = format!("{attr_name}='");
+    let pos = tag.find(&needle_sq)?;
+    let val_start = pos + needle_sq.len();
+    let val_end = tag[val_start..].find('\'')?;
+    Some(tag[val_start..val_start + val_end].to_owned())
+}
+
+fn normalize_http_url(raw: &str) -> Option<String> {
+    let unescaped = raw.trim().replace("&amp;", "&");
+    if unescaped.starts_with("https://") || unescaped.starts_with("http://") {
+        Some(unescaped)
+    } else {
+        unescaped
+            .strip_prefix("//")
+            .map(|rest| format!("https://{rest}"))
+    }
+}
+
+fn decode_base64_utf8(input: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -217,5 +356,42 @@ mod tests {
             extract_mediafire_direct_url(sample_html).as_deref(),
             Some("https://download1234.mediafire.com/abc/xyz/test.zip")
         );
+
+        // data-scrambled-url base64 for "https://download99.mediafire.com/tok/file.bin"
+        let scrambled_html = r##"<a id="downloadButton" href="#" data-scrambled-url="aHR0cHM6Ly9kb3dubG9hZDk5Lm1lZGlhZmlyZS5jb20vdG9rL2ZpbGUuYmlu">Download</a>"##;
+        assert_eq!(
+            extract_mediafire_direct_url(scrambled_html).as_deref(),
+            Some("https://download99.mediafire.com/tok/file.bin")
+        );
+
+        // aria-label="Download file" with protocol-relative non-download* host
+        let aria_html = r#"<a class="input popsok" aria-label="Download file" href="//cdn.example.net/abc/file.bin?a=1&amp;b=2">Download</a>"#;
+        assert_eq!(
+            extract_mediafire_direct_url(aria_html).as_deref(),
+            Some("https://cdn.example.net/abc/file.bin?a=1&b=2")
+        );
+
+        assert!(is_mediafire_share_url(
+            "https://www.mediafire.com/file/abc/x.zip/file"
+        ));
+        assert!(is_mediafire_share_url(
+            "https://www.mediafire.com/file_premium/abc/x.zip/file"
+        ));
+        assert!(is_mediafire_share_url(
+            "https://www.mediafire.com/download/abc"
+        ));
+        assert!(!is_mediafire_share_url(
+            "https://download1234.mediafire.com/abc/xyz/test.zip"
+        ));
+
+        // CSS `.passwordPrompt` on a normal page must NOT be flagged as password-protected.
+        let css_only = r#"<style>.passwordPrompt { display: none; }</style><a id="downloadButton" href="https://download55.mediafire.com/x/y/z.zip">DL</a>"#;
+        assert!(!has_password_prompt_div(css_only));
+        assert_eq!(
+            extract_mediafire_direct_url(css_only).as_deref(),
+            Some("https://download55.mediafire.com/x/y/z.zip")
+        );
+        let real_prompt = r#"<div class="passwordPrompt"><form></form></div>"#;
+        assert!(has_password_prompt_div(real_prompt));
     }
 }

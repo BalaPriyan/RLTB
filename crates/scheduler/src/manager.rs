@@ -92,6 +92,16 @@ impl TaskManager {
         }
     }
 
+    /// Update the task display name shown in `/status` (e.g. after resolving a share URL).
+    pub async fn set_name(&self, mid: i32, name: String) {
+        if !name.trim().is_empty()
+            && let Some(task) = self.tasks.write().await.get_mut(&mid)
+            && task.name != name
+        {
+            task.name = name;
+        }
+    }
+
     /// Remove a finished or cancelled task.
     pub async fn remove(&self, mid: i32) -> Option<TaskRecord> {
         self.tasks.write().await.remove(&mid)
@@ -251,6 +261,11 @@ mod tests {
             .await;
 
         assert_eq!(mgr.len().await, 2);
+        mgr.set_name(1, "resolved-file.zip".into()).await;
+        assert_eq!(
+            mgr.get_by_gid("g0001").await.unwrap().name,
+            "resolved-file.zip"
+        );
         assert_eq!(mgr.list_filtered(Some(10), "All").await.len(), 1);
         assert_eq!(mgr.list_filtered(None, "UP").await.len(), 1);
 

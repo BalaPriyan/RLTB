@@ -725,6 +725,15 @@ impl LeechManager {
                                 return;
                             }
                         };
+                    if args.custom_name.is_none()
+                        && let Some(resolved_name) = resolved
+                            .suggested_name
+                            .clone()
+                            .or_else(|| mltb_downloader::http::filename_from_url(&resolved.url))
+                    {
+                        self.status_ui.tasks.set_name(task_id, resolved_name).await;
+                        self.status_ui.update_status(chat_id, false).await;
+                    }
                     let mut headers = args.headers.clone();
                     if let Some(ref user) = args.auth_user {
                         let pass = args.auth_pass.as_deref().unwrap_or("");
@@ -1066,6 +1075,10 @@ impl LeechManager {
 
         self.status_ui
             .tasks
+            .set_name(task_id, display_root_name.clone())
+            .await;
+        self.status_ui
+            .tasks
             .set_status(task_id, TaskStatus::Upload, true)
             .await;
         self.status_ui.tasks.set_tool(task_id, "grammers").await;
@@ -1189,6 +1202,7 @@ impl LeechManager {
         out_dir: &PathBuf,
         err: &str,
     ) {
+        warn!(task_id, chat_id, error = %err, "leech task failed");
         let _ = tokio::fs::remove_dir_all(out_dir).await;
         self.status_ui.tasks.remove(task_id).await;
         if self.settings_store.incomplete_notifier().await
