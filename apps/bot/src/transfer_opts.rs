@@ -9,11 +9,101 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use grammers_client::message::{Message as GrMessage, ReplyMarkup};
+use grammers_session::types::PeerRef;
 use mltb_config::{NameSubRule, resolve_leech_split_size};
 use mltb_core::BotError;
+use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+
+use crate::settings_store::SettingsStore;
+
+/// Build an inline URL button opening the bot's DM chat.
+#[must_use]
+pub fn dm_start_markup(bot_username: &str, label: &str) -> Option<ReplyMarkup> {
+    let user = bot_username.trim().trim_start_matches('@');
+    if user.is_empty() {
+        return None;
+    }
+    let mut bm = ButtonMaker::new();
+    bm.url_button(
+        label,
+        format!("https://t.me/{user}?start=start"),
+        ButtonPosition::Body,
+    );
+    Some(bm.build_menu(1, 1, 1))
+}
+
+/// Ensure the user has started the bot in DM before running `/leech` or `/ytdl` from a group.
+///
+/// - When sent in DM (`chat_id > 0`), marks the user as started and returns their DM `PeerRef`.
+/// - When sent in a group (`chat_id <= 0`), replies with a `Start Bot in DM` button and returns
+///   `None` if the user has not yet started the bot in DM.
+pub async fn ensure_dm_started(message: &GrMessage, settings: &SettingsStore) -> Option<PeerRef> {
+    let chat_id = message.peer_id().bot_api_dialog_id().unwrap_or(0);
+    if chat_id > 0 {
+        let peer_ref = message.peer_ref().await.ok().flatten()?;
+        settings.mark_dm_started(chat_id, peer_ref).await;
+        return Some(peer_ref);
+    }
+
+    let Some(uid) = message.sender_id().and_then(|id| id.bot_api_dialog_id()) else {
+        let _ = message
+            .reply(html_message(
+                "Please run this command as a regular user (or in bot DM) so I can send your file(s) privately.",
+            ))
+            .await;
+        return None;
+    };
+
+    if !settings.is_dm_started(uid).await {
+        let bot_username = settings.bot_username().await;
+        let text = "Please start me in DM first so I can send your file(s) there (files are never uploaded in groups). Then send your command again.";
+        let msg = if let Some(markup) = dm_start_markup(&bot_username, "Start Bot in DM") {
+            html_message(text).reply_markup(markup)
+        } else {
+            html_message(text)
+        };
+        let _ = message.reply(msg).await;
+        return None;
+    }
+
+    let dm_peer = settings.dm_peer(uid).await;
+    if dm_peer.is_none() {
+        let bot_username = settings.bot_username().await;
+        let text = "Could not resolve your DM chat. Please start me in DM and try again.";
+        let msg = if let Some(markup) = dm_start_markup(&bot_username, "Start Bot in DM") {
+            html_message(text).reply_markup(markup)
+        } else {
+            html_message(text)
+        };
+        let _ = message.reply(msg).await;
+    }
+    dm_peer
+}
+
+/// Compute deduplicated upload target peers: `leech_dump_chat` (first, if configured & resolved
+/// and distinct from `user_id`) and `dm_peer` — **never** the group chat.
+///
+/// Returns `(targets, sent_to_dump)`.
+#[must_use]
+pub fn resolve_upload_targets(
+    dump_chat_id: i64,
+    dump_peer: Option<PeerRef>,
+    user_id: i64,
+    dm_peer: PeerRef,
+) -> (Vec<PeerRef>, bool) {
+    if dump_chat_id != 0
+        && dump_chat_id != user_id
+        && let Some(dp) = dump_peer
+    {
+        (vec![dp, dm_peer], true)
+    } else {
+        (vec![dm_peer], false)
+    }
+}
 
 /// Streaming copy buffer size (1 MiB) so file splitting stays bounded in memory.
 const SPLIT_BUF_BYTES: usize = 1024 * 1024;
@@ -325,6 +415,38 @@ pub async fn split_file_if_needed(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_upload_targets_uses_dump_and_dm_never_group() {
+        use grammers_session::types::{PeerAuth, PeerId};
+        let dm = PeerRef {
+            id: PeerId::user(111).unwrap(),
+            auth: PeerAuth::from_hash(1),
+        };
+        let dump = PeerRef {
+            id: PeerId::channel(222).unwrap(),
+            auth: PeerAuth::from_hash(2),
+        };
+        let dump_id = dump.id.bot_api_dialog_id().unwrap();
+
+        let (t, has_dump) = resolve_upload_targets(dump_id, Some(dump), 111, dm);
+        assert!(has_dump);
+        assert_eq!(t, vec![dump, dm]);
+
+        let (t, has_dump) = resolve_upload_targets(0, None, 111, dm);
+        assert!(!has_dump);
+        assert_eq!(t, vec![dm]);
+
+        // Deduplicates if dump chat IS the user's own DM.
+        let (t, has_dump) = resolve_upload_targets(111, Some(dm), 111, dm);
+        assert!(!has_dump);
+        assert_eq!(t, vec![dm]);
+
+        // Unresolved dump chat falls back to DM only (never a group).
+        let (t, has_dump) = resolve_upload_targets(dump_id, None, 111, dm);
+        assert!(!has_dump);
+        assert_eq!(t, vec![dm]);
+    }
 
     #[test]
     fn name_substitution_and_prefix() {

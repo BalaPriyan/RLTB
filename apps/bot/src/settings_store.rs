@@ -344,6 +344,10 @@ pub struct SettingsStore {
     baseline: RuntimeSettings,
     global: RwLock<RuntimeSettings>,
     users: RwLock<HashMap<i64, UserSettings>>,
+    dm_started: RwLock<HashSet<i64>>,
+    dm_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
+    bot_username: RwLock<String>,
+    session: RwLock<Option<Arc<mltb_telegram::MongoSession>>>,
     db: Option<Arc<MongoDatabase>>,
     status_ui: Arc<StatusUi>,
     prompts: Mutex<HashMap<(i64, i64), PendingPrompt>>,
@@ -362,6 +366,10 @@ impl SettingsStore {
             baseline: initial.clone(),
             global: RwLock::new(initial),
             users: RwLock::new(HashMap::new()),
+            dm_started: RwLock::new(HashSet::new()),
+            dm_peers: RwLock::new(HashMap::new()),
+            bot_username: RwLock::new(String::new()),
+            session: RwLock::new(None),
             db,
             status_ui,
             prompts: Mutex::new(HashMap::new()),
@@ -369,7 +377,105 @@ impl SettingsStore {
         }
     }
 
-    /// Load existing per-user overrides from MongoDB `users` on startup.
+    /// Store the bot username used to build `Start Bot in DM` deep links.
+    pub async fn set_bot_username(&self, username: String) {
+        *self.bot_username.write().await = username;
+    }
+
+    /// Current bot username (empty if unknown).
+    pub async fn bot_username(&self) -> String {
+        self.bot_username.read().await.clone()
+    }
+
+    /// Attach the persistent `MongoSession` so `LEECH_DUMP_CHAT` resolves across restarts.
+    pub async fn set_session(&self, session: Arc<mltb_telegram::MongoSession>) {
+        *self.session.write().await = Some(session);
+    }
+
+    /// Record that `user_id` has started/messaged the bot in DM (persisted in MongoDB `users`).
+    pub async fn mark_dm_started(&self, user_id: i64, peer_ref: grammers_session::types::PeerRef) {
+        if user_id <= 0 {
+            return;
+        }
+        self.dm_peers.write().await.insert(user_id, peer_ref);
+        let inserted = self.dm_started.write().await.insert(user_id);
+        if inserted
+            && let Some(db) = &self.db
+            && let Err(err) = db.set_user_flag(user_id, "DM_STARTED", true).await
+        {
+            warn!(user_id, error = %err, "failed to persist DM_STARTED to MongoDB");
+        }
+    }
+
+    /// Mark `user_id`'s DM unreachable (e.g. blocked) so the next command re-prompts them.
+    pub async fn mark_dm_unstarted(&self, user_id: i64) {
+        if user_id <= 0 {
+            return;
+        }
+        let removed = self.dm_started.write().await.remove(&user_id);
+        self.dm_peers.write().await.remove(&user_id);
+        if removed
+            && let Some(db) = &self.db
+            && let Err(err) = db.set_user_flag(user_id, "DM_STARTED", false).await
+        {
+            warn!(user_id, error = %err, "failed to clear DM_STARTED in MongoDB");
+        }
+    }
+
+    /// Return whether `user_id` has started the bot in DM.
+    pub async fn is_dm_started(&self, user_id: i64) -> bool {
+        self.dm_started.read().await.contains(&user_id)
+    }
+
+    /// Resolve a `PeerRef` for `user_id`'s DM (memory cache → MongoSession → ambient ref).
+    pub async fn dm_peer(&self, user_id: i64) -> Option<grammers_session::types::PeerRef> {
+        if let Some(p) = self.dm_peers.read().await.get(&user_id).copied() {
+            return Some(p);
+        }
+        let pid = grammers_session::types::PeerId::user(user_id)?;
+        if let Some(sess) = self.session.read().await.clone()
+            && let Ok(Some(pr)) = grammers_session::Session::peer_ref(sess.as_ref(), pid).await
+        {
+            return Some(pr);
+        }
+        Some(pid.to_ambient_ref())
+    }
+
+    /// Resolve a chat `PeerRef` from persistent `MongoSession` (falls back to `None` if unknown).
+    pub async fn resolve_session_peer(
+        &self,
+        chat_id: i64,
+    ) -> Option<grammers_session::types::PeerRef> {
+        let pid = grammers_session::types::PeerId::from_bot_api_dialog_id(chat_id)?;
+        let sess = self.session.read().await.clone()?;
+        grammers_session::Session::peer_ref(sess.as_ref(), pid)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Resolve a dump chat `PeerRef` from in-memory `known_peers` or persistent `MongoSession`.
+    pub async fn resolve_dump_peer(
+        &self,
+        dump_chat_id: i64,
+        known_peers: &RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
+    ) -> Option<grammers_session::types::PeerRef> {
+        if dump_chat_id == 0 {
+            return None;
+        }
+        if let Some(p) = known_peers.read().await.get(&dump_chat_id).copied() {
+            return Some(p);
+        }
+        let pid = grammers_session::types::PeerId::from_bot_api_dialog_id(dump_chat_id)?;
+        if let Some(sess) = self.session.read().await.clone()
+            && let Ok(Some(pr)) = grammers_session::Session::peer_ref(sess.as_ref(), pid).await
+        {
+            return Some(pr);
+        }
+        None
+    }
+
+    /// Load existing per-user overrides and `DM_STARTED` flags from MongoDB `users` on startup.
     pub async fn load_users_from_db(&self) {
         let Some(db) = &self.db else {
             return;
@@ -377,6 +483,7 @@ impl SettingsStore {
         match db.list_users().await {
             Ok(docs) => {
                 let mut map = self.users.write().await;
+                let mut dm = self.dm_started.write().await;
                 for d in docs {
                     let Some(uid) = d
                         .get_i64("_id")
@@ -385,6 +492,9 @@ impl SettingsStore {
                     else {
                         continue;
                     };
+                    if d.get_bool("DM_STARTED").unwrap_or(false) {
+                        dm.insert(uid);
+                    }
                     let us = UserSettings::from_doc(&d);
                     if us.override_count() > 0 {
                         map.insert(uid, us);
@@ -813,17 +923,21 @@ impl SettingsStore {
         let Some(db) = &self.db else {
             return;
         };
-        let (mut auth, mut sudo, mut tids) = (None, None, None);
+        let (mut auth, mut sudo, mut dm_started, mut tids) = (None, None, None, None);
         if let Ok(Some(existing)) = db.load_user_doc(user_id).await {
             auth = existing.get_bool("AUTH").ok();
             sudo = existing.get_bool("SUDO").ok();
+            dm_started = existing.get_bool("DM_STARTED").ok();
             tids = existing.get_array("thread_ids").ok().map(|arr| {
                 arr.iter()
                     .filter_map(|v| v.as_i64().or_else(|| v.as_i32().map(i64::from)))
                     .collect::<Vec<_>>()
             });
         }
-        let doc = us.to_doc(auth, sudo, tids.as_deref());
+        let mut doc = us.to_doc(auth, sudo, tids.as_deref());
+        if let Some(dm) = dm_started {
+            doc.insert("DM_STARTED", dm);
+        }
         if let Err(err) = db.update_user_data(user_id, doc).await {
             warn!(user_id, error = %err, "failed to save user settings to MongoDB");
         }

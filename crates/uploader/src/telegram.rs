@@ -182,6 +182,18 @@ async fn wait_cancelled(cancelled: Arc<AtomicBool>) {
     }
 }
 
+/// Return `true` when Telegram rejects a DM send because the user has not started
+/// or has blocked the bot.
+#[must_use]
+pub fn is_dm_unreachable_error(err: &str) -> bool {
+    let upper = err.to_ascii_uppercase();
+    upper.contains("USER_IS_BLOCKED")
+        || upper.contains("PEER_ID_INVALID")
+        || upper.contains("INPUT_USER_DEACTIVATED")
+        || upper.contains("YOU_BLOCKED_USER")
+        || upper.contains("USER_PRIVACY_RESTRICTED")
+}
+
 /// Optional per-upload overrides.
 #[derive(Debug, Clone, Default)]
 pub struct UploadOptions {
@@ -202,8 +214,43 @@ pub async fn upload_file_with_progress<F, Fut>(
     options: UploadOptions,
     cancelled: Arc<AtomicBool>,
     secrets: Arc<[String]>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<u64, BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let (bytes, _) = upload_file_to_targets(
+        client,
+        peer,
+        &[],
+        path,
+        caption,
+        options,
+        cancelled,
+        secrets,
+        on_progress,
+    )
+    .await?;
+    Ok(bytes)
+}
+
+/// Upload `path` **once** to `primary_peer`, then copy the sent Telegram media
+/// (zero re-upload) to each peer in `copy_peers`.
+///
+/// Returns `(bytes_uploaded, per_copy_peer_results)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_file_to_targets<F, Fut>(
+    client: &Client,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    path: &Path,
+    caption: &str,
+    options: UploadOptions,
+    cancelled: Arc<AtomicBool>,
+    secrets: Arc<[String]>,
+    mut on_progress: F,
+) -> Result<(u64, Vec<Result<(), BotError>>), BotError>
 where
     F: FnMut(UploadProgress) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
@@ -309,14 +356,38 @@ where
         UploadKind::File => msg.file(uploaded),
     };
 
-    client.send_message(peer, msg).await.map_err(|e| {
+    let sent_msg = client.send_message(primary_peer, msg).await.map_err(|e| {
         BotError::Upload(format!(
             "failed to send uploaded file: {}",
             redact_error(&e, &secrets)
         ))
     })?;
 
-    Ok(total_u64)
+    let mut copy_results = Vec::with_capacity(copy_peers.len());
+    if !copy_peers.is_empty() {
+        let media = sent_msg.media();
+        for &target in copy_peers {
+            let Some(ref m) = media else {
+                copy_results.push(Err(BotError::Upload(
+                    "sent message contained no reusable media handle".into(),
+                )));
+                continue;
+            };
+            let copy_msg = InputMessage::new()
+                .text(caption)
+                .link_preview(false)
+                .copy_media(m);
+            match client.send_message(target, copy_msg).await {
+                Ok(_) => copy_results.push(Ok(())),
+                Err(e) => copy_results.push(Err(BotError::Upload(format!(
+                    "failed to copy media to target chat: {}",
+                    redact_error(&e, &secrets)
+                )))),
+            }
+        }
+    }
+
+    Ok((total_u64, copy_results))
 }
 
 #[cfg(test)]
@@ -383,6 +454,15 @@ mod tests {
             parse_ffprobe_kv("width=1920\nheight=1080\nduration=12.5\n"),
             (Duration::from_secs_f64(12.5), 1920, 1080)
         );
+    }
+
+    #[test]
+    fn dm_unreachable_error_detection() {
+        assert!(is_dm_unreachable_error(
+            "failed to send: RPC error 403 USER_IS_BLOCKED"
+        ));
+        assert!(is_dm_unreachable_error("PEER_ID_INVALID"));
+        assert!(!is_dm_unreachable_error("FLOOD_WAIT_10"));
     }
 
     #[tokio::test]

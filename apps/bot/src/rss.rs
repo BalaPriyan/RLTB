@@ -23,6 +23,9 @@ use tracing::{info, warn};
 
 use crate::settings_store::{PendingKind, SettingsStore};
 
+/// Maximum RSS/Atom feed response size (5 MiB) to prevent memory exhaustion.
+const MAX_RSS_BYTES: usize = 5 * 1024 * 1024;
+
 /// Parsed entry from an RSS 2.0 `<item>` or Atom `<entry>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedItem {
@@ -219,14 +222,15 @@ impl RssManager {
         ))
     }
 
-    /// Fetch and parse an RSS 2.0 or Atom feed URL (with SSRF guard on initial & final URL).
+    /// Fetch and parse an RSS 2.0 or Atom feed URL (SSRF-guarded, 5 MiB streaming cap).
     pub async fn fetch_feed(&self, url: &str) -> Result<Vec<FeedItem>, String> {
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
             return Err("Feed URL must start with http:// or https://".to_owned());
         }
         let allow_private = mltb_security::allow_private_urls_from_env();
         mltb_security::ensure_public_url(url, 80, allow_private).await?;
-        let resp = self
+        let mut resp = self
             .http
             .get(url)
             .timeout(Duration::from_secs(20))
@@ -237,10 +241,27 @@ impl RssManager {
         if !resp.status().is_success() {
             return Err(format!("HTTP {}", resp.status()));
         }
-        let body = resp
-            .text()
+        if let Some(len) = resp.content_length()
+            && len > u64::try_from(MAX_RSS_BYTES).unwrap_or(u64::MAX)
+        {
+            return Err(format!(
+                "RSS feed exceeds {MAX_RSS_BYTES} byte safety limit"
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| redact_error(&e, &self.secrets))?;
+            .map_err(|e| redact_error(&e, &self.secrets))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RSS_BYTES {
+                return Err(format!(
+                    "RSS feed exceeds {MAX_RSS_BYTES} byte safety limit"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8_lossy(&bytes);
         Ok(parse_feed_items(&body))
     }
 
@@ -516,15 +537,7 @@ impl RssManager {
             let Ok(items) = self.fetch_feed(&sub.link).await else {
                 continue;
             };
-            let mut new_items = Vec::new();
-            for item in &items {
-                if item.link == sub.last_feed || item.title == sub.last_name {
-                    break;
-                }
-                if sub.matches_filters(&item.title) {
-                    new_items.push(item.clone());
-                }
-            }
+            let new_items = collect_new_items(&items, &sub);
             if new_items.is_empty() {
                 continue;
             }
@@ -533,11 +546,16 @@ impl RssManager {
             } else {
                 sub.chat_id
             };
-            if let Some(peer_id) = PeerId::from_bot_api_dialog_id(target_chat) {
-                let peer = PeerRef {
-                    id: peer_id,
+            let peer = match self.settings.resolve_session_peer(target_chat).await {
+                Some(p) => Some(p),
+                None => PeerId::from_bot_api_dialog_id(target_chat).map(|id| PeerRef {
+                    id,
                     auth: PeerAuth::default(),
-                };
+                }),
+            };
+            // Deliver oldest-first and only advance the cursor to the last item that succeeded.
+            let mut last_delivered: Option<&FeedItem> = None;
+            if let Some(peer) = peer {
                 for item in new_items.iter().rev() {
                     let text = format!(
                         "<b>RSS: {}</b>\n<a href=\"{}\">{}</a>",
@@ -549,18 +567,24 @@ impl RssManager {
                         warn!(
                             target_chat,
                             error = %redact_error(&err, &self.secrets),
-                            "failed to deliver RSS update"
+                            "failed to deliver RSS update; keeping cursor so unsent items retry"
                         );
                         break;
                     }
+                    last_delivered = Some(item);
                 }
             }
-            if let Some(newest) = items.first() {
+            if let Some(delivered) = last_delivered {
+                let cursor_key = if delivered.guid.is_empty() {
+                    &delivered.link
+                } else {
+                    &delivered.guid
+                };
                 let mut map = self.feeds.write().await;
                 let snap = if let Some(user_feeds) = map.get_mut(&uid) {
                     if let Some(entry) = user_feeds.get_mut(&title) {
-                        entry.last_feed = newest.link.clone();
-                        entry.last_name = newest.title.clone();
+                        entry.last_feed = cursor_key.clone();
+                        entry.last_name = delivered.title.clone();
                     }
                     Some(user_feeds.clone())
                 } else {
@@ -573,6 +597,25 @@ impl RssManager {
             }
         }
     }
+}
+
+/// Collect unseen matching items (newest-first) stopping on `guid` or `link` match
+/// — never stopping on duplicate titles alone.
+#[must_use]
+fn collect_new_items(items: &[FeedItem], sub: &RssSubscription) -> Vec<FeedItem> {
+    let mut new_items = Vec::new();
+    for item in items {
+        let seen = !sub.last_feed.is_empty()
+            && (item.link == sub.last_feed
+                || (!item.guid.is_empty() && item.guid == sub.last_feed));
+        if seen {
+            break;
+        }
+        if sub.matches_filters(&item.title) {
+            new_items.push(item.clone());
+        }
+    }
+    new_items
 }
 
 /// Stable deterministic 8-hex-char FNV-1a ID for RSS callback payloads (< 64 bytes),
@@ -794,6 +837,40 @@ mod tests {
         assert!(sub.matches_filters("Movie.1080p.WEB"));
         assert!(!sub.matches_filters("Movie.1080p.CAM"));
         assert!(!sub.matches_filters("Movie.480p.WEB"));
+    }
+
+    #[test]
+    fn collect_new_items_dedups_by_guid_or_link_not_title() {
+        let sub = RssSubscription {
+            title: "t".into(),
+            link: "https://example.com/rss".into(),
+            last_feed: "g1".into(),
+            last_name: "Episode".into(),
+            paused: false,
+            inf: vec![],
+            exf: vec![],
+            chat_id: 1,
+        };
+        let items = vec![
+            FeedItem {
+                title: "Episode".into(), // Same title, newer guid/link: must be included!
+                link: "https://example.com/2".into(),
+                guid: "g2".into(),
+            },
+            FeedItem {
+                title: "Episode".into(),
+                link: "https://example.com/1".into(),
+                guid: "g1".into(),
+            },
+            FeedItem {
+                title: "Old".into(),
+                link: "https://example.com/0".into(),
+                guid: "g0".into(),
+            },
+        ];
+        let got = collect_new_items(&items, &sub);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].guid, "g2");
     }
 
     #[test]

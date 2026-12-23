@@ -41,12 +41,41 @@ struct StatusEntry {
     status_filter: String,
     is_user: bool,
     overview_mode: bool,
+    generation: u64,
+    loop_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for StatusEntry {
+    fn drop(&mut self) {
+        if let Some(h) = self.loop_handle.take() {
+            h.abort();
+        }
+    }
+}
+
+/// Check whether `clicker` in `chat_id` is allowed to manipulate the status entry for `sid`.
+fn can_control_status(
+    sid: i64,
+    is_user: bool,
+    chat_id: i64,
+    clicker: Option<i64>,
+    access: &AccessPolicy,
+) -> bool {
+    if access.can_admin(clicker) {
+        return true;
+    }
+    if is_user {
+        clicker == Some(sid)
+    } else {
+        chat_id == sid
+    }
 }
 
 /// Manages per-chat (and `/status me` per-user) shared status messages.
 pub struct StatusUi {
     pub tasks: Arc<TaskManager>,
     entries: Mutex<HashMap<i64, StatusEntry>>,
+    next_gen: AtomicU64,
     started_at: Instant,
     status_update_interval_secs: AtomicU64,
     status_limit: AtomicUsize,
@@ -65,6 +94,7 @@ impl StatusUi {
         Self {
             tasks,
             entries: Mutex::new(HashMap::new()),
+            next_gen: AtomicU64::new(1),
             started_at,
             status_update_interval_secs: AtomicU64::new(status_update_interval.as_secs().max(1)),
             status_limit: AtomicUsize::new(status_limit.max(1)),
@@ -290,6 +320,12 @@ impl StatusUi {
             return;
         };
 
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        let ui_ref = Arc::clone(self);
+        let loop_handle = tokio::spawn(async move {
+            ui_ref.refresh_loop(sid, generation).await;
+        });
+
         let old_msg = {
             let mut map = self.entries.lock().await;
             let prev = map.insert(
@@ -303,25 +339,32 @@ impl StatusUi {
                     status_filter: "All".to_owned(),
                     is_user,
                     overview_mode: false,
+                    generation,
+                    loop_handle: Some(loop_handle),
                 },
             );
-            prev.map(|e| e.message)
+            prev.map(|mut e| {
+                if let Some(h) = e.loop_handle.take() {
+                    h.abort();
+                }
+                e.message.clone()
+            })
         };
 
         if let Some(old) = old_msg {
             let _ = old.delete().await;
         }
-
-        let ui_ref = Arc::clone(self);
-        tokio::spawn(async move {
-            ui_ref.refresh_loop(sid).await;
-        });
     }
 
-    async fn refresh_loop(self: Arc<Self>, sid: i64) {
+    async fn refresh_loop(self: Arc<Self>, sid: i64, generation: u64) {
         loop {
             sleep(self.refresh_interval()).await;
-            let active = self.entries.lock().await.contains_key(&sid);
+            let active = self
+                .entries
+                .lock()
+                .await
+                .get(&sid)
+                .is_some_and(|e| e.generation == generation);
             if !active {
                 break;
             }
@@ -417,45 +460,67 @@ impl StatusUi {
     }
 
     /// Handle `st:<sid>:<op>[:<arg>]` callback queries.
-    pub async fn handle_status_callback(&self, query: &CallbackQuery, parts: &[&str]) {
+    pub async fn handle_status_callback(
+        &self,
+        query: &CallbackQuery,
+        parts: &[&str],
+        access: &AccessPolicy,
+    ) {
         let Some(sid) = parts.get(1).and_then(|s| s.parse::<i64>().ok()) else {
             let _ = query.answer().send().await;
             return;
         };
+        let clicker = query.sender_id().bot_api_dialog_id();
+        let chat_id = query.peer_id().bot_api_dialog_id().unwrap_or(0);
         let op = parts.get(2).copied().unwrap_or("");
         let arg = parts.get(3).copied().unwrap_or("");
 
-        {
+        let allowed = {
             let mut map = self.entries.lock().await;
             if let Some(entry) = map.get_mut(&sid) {
-                match op {
-                    "ref" => entry.overview_mode = false,
-                    "nex" => {
-                        entry.overview_mode = false;
-                        entry.page_no += entry.page_step as isize;
-                    }
-                    "pre" => {
-                        entry.overview_mode = false;
-                        entry.page_no -= entry.page_step as isize;
-                    }
-                    "ps" => {
-                        if let Ok(step) = arg.parse::<usize>() {
-                            entry.page_step = step.max(1);
+                if !can_control_status(sid, entry.is_user, chat_id, clicker, access) {
+                    false
+                } else {
+                    match op {
+                        "ref" => entry.overview_mode = false,
+                        "nex" => {
+                            entry.overview_mode = false;
+                            entry.page_no += entry.page_step as isize;
                         }
+                        "pre" => {
+                            entry.overview_mode = false;
+                            entry.page_no -= entry.page_step as isize;
+                        }
+                        "ps" => {
+                            if let Ok(step) = arg.parse::<usize>() {
+                                entry.page_step = step.max(1);
+                            }
+                        }
+                        "st" => {
+                            entry.overview_mode = false;
+                            entry.page_no = 1;
+                            entry.status_filter = if arg == "ALL" {
+                                "All".to_owned()
+                            } else {
+                                arg.to_owned()
+                            };
+                        }
+                        "ov" => entry.overview_mode = true,
+                        _ => {}
                     }
-                    "st" => {
-                        entry.overview_mode = false;
-                        entry.page_no = 1;
-                        entry.status_filter = if arg == "ALL" {
-                            "All".to_owned()
-                        } else {
-                            arg.to_owned()
-                        };
-                    }
-                    "ov" => entry.overview_mode = true,
-                    _ => {}
+                    true
                 }
+            } else {
+                true
             }
+        };
+        if !allowed {
+            let _ = query
+                .answer()
+                .alert(ui().get("common.not_yours"))
+                .send()
+                .await;
+            return;
         }
         let _ = query.answer().send().await;
         self.update_status(sid, true).await;
@@ -826,5 +891,27 @@ impl StatusUi {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn can_control_status_enforces_scope() {
+        let access = AccessPolicy {
+            owner_id: 99,
+            ..AccessPolicy::default()
+        };
+        // Chat status: same chat allowed, other chat rejected, admin allowed.
+        assert!(can_control_status(-1001, false, -1001, Some(10), &access));
+        assert!(!can_control_status(-1001, false, -1002, Some(10), &access));
+        assert!(can_control_status(-1001, false, -1002, Some(99), &access));
+
+        // User status: same user allowed, other user rejected, admin allowed.
+        assert!(can_control_status(42, true, -1001, Some(42), &access));
+        assert!(!can_control_status(42, true, -1001, Some(43), &access));
+        assert!(can_control_status(42, true, -1001, Some(99), &access));
     }
 }

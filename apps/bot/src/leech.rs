@@ -33,7 +33,7 @@ use mltb_downloader::torrent::{TorrentEngine, TorrentSource};
 use mltb_scheduler::{TaskRecord, TaskStatus};
 use mltb_security::redact_error;
 use mltb_telegram::html_message;
-use mltb_uploader::telegram::{UploadOptions, upload_file_with_progress};
+use mltb_uploader::telegram::{UploadOptions, is_dm_unreachable_error, upload_file_to_targets};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -42,7 +42,8 @@ use crate::help_ui;
 use crate::settings_store::SettingsStore;
 use crate::status_ui::StatusUi;
 use crate::transfer_opts::{
-    QueueLimits, apply_name_substitute, apply_prefix, is_extension_allowed, split_file_if_needed,
+    QueueLimits, apply_name_substitute, apply_prefix, dm_start_markup, ensure_dm_started,
+    is_extension_allowed, resolve_upload_targets, split_file_if_needed,
 };
 
 const DOWNLOAD_ROOT: &str = "downloads";
@@ -309,6 +310,14 @@ fn media_file_name(media: &Media) -> String {
     }
 }
 
+fn task_message_link_with_slot(chat_id: i64, mid: i32, bulk_slot: Option<usize>) -> Option<String> {
+    let base = task_message_link(chat_id, mid)?;
+    match bulk_slot {
+        Some(slot) => Some(format!("{base}#bulk-{slot}")),
+        None => Some(base),
+    }
+}
+
 /// Shared manager executing `/leech` transfers across `rust-http`, `librqbit`, `rust-ftp`,
 /// `rust-sftp`, and Telegram media downloads.
 pub struct LeechManager {
@@ -320,6 +329,7 @@ pub struct LeechManager {
     queues: QueueLimits,
     db: Option<Arc<MongoDatabase>>,
     known_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
+    task_db_keys: RwLock<HashMap<u64, String>>,
     secrets: Arc<[String]>,
 }
 
@@ -346,15 +356,21 @@ impl LeechManager {
             queues,
             db,
             known_peers: RwLock::new(HashMap::new()),
+            task_db_keys: RwLock::new(HashMap::new()),
             secrets,
         }
     }
 
-    /// Cache a seen `PeerRef` so `LEECH_DUMP_CHAT` resolves cleanly.
+    /// Cache a seen `PeerRef` so `LEECH_DUMP_CHAT` and shutdown notices resolve cleanly.
     pub async fn remember_peer(&self, chat_id: i64, peer: grammers_session::types::PeerRef) {
         if chat_id != 0 {
             self.known_peers.write().await.insert(chat_id, peer);
         }
+    }
+
+    /// Look up a previously seen `PeerRef` for `chat_id`.
+    pub async fn known_peer(&self, chat_id: i64) -> Option<grammers_session::types::PeerRef> {
+        self.known_peers.read().await.get(&chat_id).copied()
     }
 
     async fn read_replied_bytes(
@@ -445,12 +461,26 @@ impl LeechManager {
                     .await;
                 return;
             }
+            let Some(dm_peer) = ensure_dm_started(&message, &self.settings_store).await else {
+                return;
+            };
             let notice = format!(
-                "📦 Queued <b>{}</b> bulk leech task(s). Track them in /status.",
-                links.len()
+                "📦 Queued <b>{}</b> bulk leech task(s). Files will be sent to your DM{}. Track them in /status.",
+                links.len(),
+                if self
+                    .settings_store
+                    .effective_for_user(message.sender_id().and_then(|id| id.bot_api_dialog_id()))
+                    .await
+                    .leech_dump_chat
+                    != 0
+                {
+                    " and Leech Dump"
+                } else {
+                    ""
+                }
             );
             let _ = message.reply(html_message(&notice)).await;
-            for link in links {
+            for (idx, link) in links.into_iter().enumerate() {
                 let mut child_args = base_args.clone();
                 child_args.url = Some(link);
                 child_args.custom_name = None;
@@ -460,8 +490,17 @@ impl LeechManager {
                 let msg = message.clone();
                 let cmd_mid = message.id();
                 tokio::spawn(async move {
-                    this.run_single(cli, msg, cmd_mid, child_args, None, None)
-                        .await;
+                    this.run_single(
+                        cli,
+                        msg,
+                        cmd_mid,
+                        Some(idx + 1),
+                        dm_peer,
+                        child_args,
+                        None,
+                        None,
+                    )
+                    .await;
                 });
             }
             return;
@@ -518,16 +557,32 @@ impl LeechManager {
             return;
         }
 
+        let Some(dm_peer) = ensure_dm_started(&message, &self.settings_store).await else {
+            return;
+        };
+
         let mid = message.id();
-        self.run_single(client, message, mid, args, torrent_bytes, tg_media)
-            .await;
+        self.run_single(
+            client,
+            message,
+            mid,
+            None,
+            dm_peer,
+            args,
+            torrent_bytes,
+            tg_media,
+        )
+        .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_single(
         self: Arc<Self>,
         client: Client,
         message: GrMessage,
         cmd_mid: i32,
+        bulk_slot: Option<usize>,
+        dm_peer: grammers_session::types::PeerRef,
         args: LeechArgs,
         torrent_bytes: Option<(String, Vec<u8>)>,
         tg_media: Option<(String, Media)>,
@@ -659,7 +714,13 @@ impl LeechManager {
         }
 
         let incomplete_notifier = self.settings_store.incomplete_notifier().await;
-        let task_db_key = task_message_link(chat_id, cmd_mid);
+        let task_db_key = task_message_link_with_slot(chat_id, cmd_mid, bulk_slot);
+        if let Some(ref link) = task_db_key {
+            self.task_db_keys
+                .write()
+                .await
+                .insert(task_id, link.clone());
+        }
         if incomplete_notifier
             && let Some(db) = &self.db
             && let Some(link) = &task_db_key
@@ -1071,16 +1132,26 @@ impl LeechManager {
             }
         }
 
-        let target_peer = if effective.leech_dump_chat != 0 {
-            self.known_peers
-                .read()
-                .await
-                .get(&effective.leech_dump_chat)
-                .copied()
-                .unwrap_or(peer_ref)
-        } else {
-            peer_ref
+        let dump_peer = self
+            .settings_store
+            .resolve_dump_peer(effective.leech_dump_chat, &self.known_peers)
+            .await;
+        if effective.leech_dump_chat != 0 && dump_peer.is_none() {
+            warn!(
+                dump_chat = effective.leech_dump_chat,
+                "LEECH_DUMP_CHAT peer not resolved yet; sending to user DM only (never group)"
+            );
+        }
+        let (upload_targets, has_dump_target) = resolve_upload_targets(
+            effective.leech_dump_chat,
+            dump_peer,
+            owner_uid.unwrap_or(0),
+            dm_peer,
+        );
+        let Some(&primary_peer) = upload_targets.first() else {
+            return;
         };
+        let copy_peers = &upload_targets[1..];
 
         if !args.force_up && self.queues.has_upload_limit() {
             self.status_ui
@@ -1123,6 +1194,9 @@ impl LeechManager {
         let total_parts = upload_queue.len();
         let mut uploaded_bytes = 0u64;
         let mut upload_err: Option<String> = None;
+        let mut dm_unreachable = false;
+        let mut dm_copy_err: Option<String> = None;
+        let _ = peer_ref;
         for (idx, part_path) in upload_queue.iter().enumerate() {
             let part_base = part_path
                 .file_name()
@@ -1151,9 +1225,10 @@ impl LeechManager {
                 as_document: effective.as_document,
                 file_name: Some(final_name),
             };
-            match upload_file_with_progress(
+            match upload_file_to_targets(
                 &client,
-                target_peer,
+                primary_peer,
+                copy_peers,
                 part_path,
                 &caption,
                 opts,
@@ -1178,9 +1253,29 @@ impl LeechManager {
             )
             .await
             {
-                Ok(n) => uploaded_bytes = uploaded_bytes.saturating_add(n),
+                Ok((n, copy_results)) => {
+                    uploaded_bytes = uploaded_bytes.saturating_add(n);
+                    if has_dump_target && let Some(Err(err)) = copy_results.first() {
+                        let clean = redact_error(err, &task_secrets);
+                        if is_dm_unreachable_error(&clean) {
+                            dm_unreachable = true;
+                            if let Some(uid) = owner_uid {
+                                self.settings_store.mark_dm_unstarted(uid).await;
+                            }
+                        }
+                        warn!(error = %clean, "failed to copy uploaded file to user DM");
+                        dm_copy_err = Some(clean);
+                    }
+                }
                 Err(err) => {
-                    upload_err = Some(redact_error(&err, &task_secrets));
+                    let clean = redact_error(&err, &task_secrets);
+                    if !has_dump_target && is_dm_unreachable_error(&clean) {
+                        dm_unreachable = true;
+                        if let Some(uid) = owner_uid {
+                            self.settings_store.mark_dm_unstarted(uid).await;
+                        }
+                    }
+                    upload_err = Some(clean);
                     break;
                 }
             }
@@ -1193,13 +1288,19 @@ impl LeechManager {
             uploaded_bytes,
             "leech task completed"
         );
-        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        let preserve_for_restart = upload_err.is_some() && self.status_ui.tasks.is_shutting_down();
+        if !preserve_for_restart {
+            let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        }
+        let stored_db_key = self.task_db_keys.write().await.remove(&task_id);
         self.status_ui.tasks.remove(task_id).await;
-        if incomplete_notifier
+        if !preserve_for_restart
+            && incomplete_notifier
             && let Some(db) = &self.db
-            && let Some(link) = &task_db_key
+            && let Some(link) = stored_db_key.as_deref().or(task_db_key.as_deref())
+            && let Err(err) = db.rm_complete_task(link).await
         {
-            let _ = db.rm_complete_task(link).await;
+            warn!(link, error = %err, "failed to remove completed leech task from MongoDB");
         }
 
         let display_name = apply_prefix(
@@ -1213,17 +1314,49 @@ impl LeechManager {
                 } else {
                     ""
                 };
+                let sent_to = match (has_dump_target, dm_copy_err.is_some()) {
+                    (true, false) => "Leech Dump + your DM",
+                    (true, true) => "Leech Dump (could not deliver to your DM)",
+                    (false, _) => "your DM",
+                };
                 let text = format!(
-                    "<b>{}</b>\n<b>Size:</b> {}\n<b>Engine:</b> <code>{}</code>\n<b>Total Files:</b> {total_parts}{warn_line}",
+                    "<b>{}</b>\n<b>Size:</b> {}\n<b>Engine:</b> <code>{}</code>\n<b>Total Files:</b> {total_parts}\n<b>Sent to:</b> {sent_to}{warn_line}",
                     escape_html(&display_name),
                     format_bytes(uploaded_bytes),
                     escape_html(&engine_badge),
                 );
-                let _ = message.reply(html_message(&text)).await;
+                let bot_username = self.settings_store.bot_username().await;
+                let msg = if chat_id < 0 || dm_unreachable {
+                    let label = if dm_unreachable {
+                        "Start Bot in DM"
+                    } else {
+                        "Open Bot DM"
+                    };
+                    match dm_start_markup(&bot_username, label) {
+                        Some(m) => html_message(&text).reply_markup(m),
+                        None => html_message(&text),
+                    }
+                } else {
+                    html_message(&text)
+                };
+                let _ = message.reply(msg).await;
             }
             Some(clean) => {
-                let text = ui().render("common.error_prefix", &[("error", &escape_html(&clean))]);
-                let _ = message.reply(html_message(&text)).await;
+                let bot_username = self.settings_store.bot_username().await;
+                let text = if dm_unreachable {
+                    "Could not send file(s) to your DM (start or unblock the bot in DM, then retry). Files are never uploaded in groups.".to_owned()
+                } else {
+                    ui().render("common.error_prefix", &[("error", &escape_html(&clean))])
+                };
+                let msg = if dm_unreachable {
+                    match dm_start_markup(&bot_username, "Start Bot in DM") {
+                        Some(m) => html_message(&text).reply_markup(m),
+                        None => html_message(&text),
+                    }
+                } else {
+                    html_message(&text)
+                };
+                let _ = message.reply(msg).await;
             }
         }
         self.status_ui.cleanup_if_empty(chat_id).await;
@@ -1239,14 +1372,26 @@ impl LeechManager {
         out_dir: &PathBuf,
         err: &str,
     ) {
+        let preserve_for_restart = self.status_ui.tasks.is_shutting_down();
+        if preserve_for_restart {
+            info!(
+                task_id,
+                cmd_mid, chat_id, "preserving incomplete leech task record and folder for restart"
+            );
+            self.task_db_keys.write().await.remove(&task_id);
+            self.status_ui.tasks.remove(task_id).await;
+            return;
+        }
         warn!(task_id, cmd_mid, chat_id, error = %err, "leech task failed");
         let _ = tokio::fs::remove_dir_all(out_dir).await;
+        let stored_db_key = self.task_db_keys.write().await.remove(&task_id);
         self.status_ui.tasks.remove(task_id).await;
         if self.settings_store.incomplete_notifier().await
             && let Some(db) = &self.db
-            && let Some(link) = task_message_link(chat_id, cmd_mid)
+            && let Some(link) = stored_db_key.or_else(|| task_message_link(chat_id, cmd_mid))
+            && let Err(rm_err) = db.rm_complete_task(&link).await
         {
-            let _ = db.rm_complete_task(&link).await;
+            warn!(link = %link, error = %rm_err, "failed to remove failed leech task from MongoDB");
         }
         let text = ui().render("common.error_prefix", &[("error", &escape_html(err))]);
         let _ = cmd_msg.reply(html_message(&text)).await;
@@ -1324,6 +1469,22 @@ mod tests {
         assert_eq!(
             classify_url("sftp://user:pass@host/file.bin").unwrap(),
             LeechBackend::Sftp
+        );
+    }
+
+    #[test]
+    fn task_message_link_with_slot_separates_bulk_children() {
+        assert_eq!(
+            task_message_link_with_slot(-1_001_234_567_890, 42, None),
+            Some("https://t.me/c/1234567890/42".to_owned())
+        );
+        assert_eq!(
+            task_message_link_with_slot(-1_001_234_567_890, 42, Some(1)),
+            Some("https://t.me/c/1234567890/42#bulk-1".to_owned())
+        );
+        assert_eq!(
+            task_message_link_with_slot(-1_001_234_567_890, 42, Some(2)),
+            Some("https://t.me/c/1234567890/42#bulk-2".to_owned())
         );
     }
 }

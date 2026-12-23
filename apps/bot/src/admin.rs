@@ -110,7 +110,13 @@ async fn dir_stats(path: &Path) -> (u64, u64) {
     (items, bytes)
 }
 
-/// Handle `/clean` — remove unused entries inside `downloads/`, skipping active task directories.
+/// Entries inside `downloads/` that `/clean` must never remove.
+fn should_skip_clean_entry(name: &str, active_gids: &std::collections::HashSet<String>) -> bool {
+    name == ".rqbit_session" || active_gids.contains(name)
+}
+
+/// Handle `/clean` — remove unused entries inside `downloads/`, skipping active task directories
+/// and the shared BitTorrent session directory (`.rqbit_session`).
 pub async fn handle_clean(message: &GrMessage, status_ui: &StatusUi, access: &AccessPolicy) {
     let tpl = ui();
     let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
@@ -146,7 +152,7 @@ pub async fn handle_clean(message: &GrMessage, status_ui: &StatusUi, access: &Ac
 
     while let Ok(Some(entry)) = rd.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if active_gids.contains(&name) {
+        if should_skip_clean_entry(&name, &active_gids) {
             skipped += 1;
             continue;
         }
@@ -947,6 +953,14 @@ mod tests {
         );
         assert_eq!(encode_path_segment("a/b?c&d"), "a%2Fb%3Fc%26d");
         assert_eq!(encode_path_segment("dune-part_2.0~"), "dune-part_2.0~");
+    }
+
+    #[test]
+    fn clean_skips_active_gids_and_rqbit_session() {
+        let active: std::collections::HashSet<String> = ["g0001".to_owned()].into_iter().collect();
+        assert!(should_skip_clean_entry(".rqbit_session", &active));
+        assert!(should_skip_clean_entry("g0001", &active));
+        assert!(!should_skip_clean_entry("g0002", &active));
     }
 
     #[test]

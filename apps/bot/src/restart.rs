@@ -282,7 +282,6 @@ pub async fn handle_restart_callback(
         }
     }
 
-    clean_downloads_on_boot().await;
     info!("Restart confirmed; triggering graceful shutdown...");
     let _ = restart_tx.send(true);
 }

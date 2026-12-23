@@ -1,7 +1,7 @@
 //! Single authoritative owner for active tasks, lookup, and cancellation.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::RwLock;
 
@@ -34,6 +34,7 @@ pub struct OverviewStats {
 pub struct TaskManager {
     tasks: RwLock<BTreeMap<u64, TaskRecord>>,
     next_id: AtomicU64,
+    shutting_down: AtomicBool,
 }
 
 impl TaskManager {
@@ -192,6 +193,22 @@ impl TaskManager {
             task.cancel();
         }
         matches.len()
+    }
+
+    /// True once graceful shutdown or `/restart` cancellation has started.
+    #[must_use]
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Relaxed)
+    }
+
+    /// Mark shutting down, cooperatively cancel every active task, and return their snapshots.
+    pub async fn cancel_all_for_shutdown(&self) -> Vec<TaskRecord> {
+        self.shutting_down.store(true, Ordering::Relaxed);
+        let all: Vec<TaskRecord> = self.tasks.read().await.values().cloned().collect();
+        for task in &all {
+            task.cancel();
+        }
+        all
     }
 
     /// Trigger force-start on a task by GID (`mode`: `"fd"`, `"fu"`, or `""` for both).
@@ -369,5 +386,21 @@ mod tests {
         assert_eq!(mgr.remove(id_a).await.unwrap().gid, gid_a);
         assert_eq!(mgr.len().await, 1);
         assert_eq!(mgr.get_by_mid(chat_b, shared_mid).await.unwrap().id, id_b);
+    }
+
+    #[tokio::test]
+    async fn cancel_all_for_shutdown_sets_flag_and_cancels_all() {
+        let mgr = TaskManager::new();
+        assert!(!mgr.is_shutting_down());
+        mgr.register(sample(1, 10, -100, "g0001", 1, TaskStatus::Download, 10.0))
+            .await;
+        mgr.register(sample(2, 11, -200, "g0002", 2, TaskStatus::Upload, 20.0))
+            .await;
+
+        let cancelled = mgr.cancel_all_for_shutdown().await;
+        assert!(mgr.is_shutting_down());
+        assert_eq!(cancelled.len(), 2);
+        assert!(mgr.get_by_id(1).await.unwrap().is_cancelled());
+        assert!(mgr.get_by_id(2).await.unwrap().is_cancelled());
     }
 }

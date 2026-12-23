@@ -61,15 +61,18 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
         .map_err(|e| BotError::MtProto(redact_error(&e, &secrets)))?;
     let mut handler_tasks = JoinSet::new();
 
+    let shutdown_reason: &'static str;
     loop {
         tokio::select! {
-            () = shutdown::wait_for_signal() => {
-                info!("Shutdown signal received, saving session and stopping gracefully...");
+            sig = shutdown::wait_for_signal() => {
+                info!(signal = sig, "Shutdown signal received, cancelling active tasks...");
+                shutdown_reason = "shutting down";
                 break;
             }
             changed = restart_rx.changed() => {
                 if changed.is_ok() && *restart_rx.borrow() {
-                    info!("Restart requested, saving session and exiting cleanly...");
+                    info!("Restart requested, cancelling active tasks...");
+                    shutdown_reason = "restarting";
                     break;
                 }
             }
@@ -89,13 +92,16 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                         let secrets = Arc::clone(&secrets);
                         handler_tasks.spawn(async move {
                             let chat_id = message.peer_id().bot_api_dialog_id().unwrap_or(0);
+                            let sender_uid =
+                                message.sender_id().and_then(|id| id.bot_api_dialog_id());
                             if let Ok(Some(peer_ref)) = message.peer_ref().await {
                                 ytdl.remember_peer(chat_id, peer_ref).await;
                                 leech.remember_peer(chat_id, peer_ref).await;
+                                if chat_id > 0 && sender_uid == Some(chat_id) {
+                                    settings_store.mark_dm_started(chat_id, peer_ref).await;
+                                }
                             }
                             let access = access_store.snapshot().await;
-                            let sender_uid =
-                                message.sender_id().and_then(|id| id.bot_api_dialog_id());
                             let parsed = parse_command(
                                 message.text(),
                                 &ctx.bot_username,
@@ -496,7 +502,11 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                     status_ui.handle_force_callback(&query, &refs, &access).await;
                                 }
                                 Some("yq") => ytdl.handle_callback(&query, &refs).await,
-                                Some("st") => status_ui.handle_status_callback(&query, &refs).await,
+                                Some("st") => {
+                                    status_ui
+                                        .handle_status_callback(&query, &refs, &access)
+                                        .await;
+                                }
                                 Some("cn") | Some("ca") => {
                                     status_ui
                                         .handle_cancel_callback(
@@ -527,12 +537,58 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
         }
     }
 
+    let cancelled_tasks = status_ui.tasks.cancel_all_for_shutdown().await;
+    if !cancelled_tasks.is_empty() {
+        let mut by_chat: std::collections::BTreeMap<i64, usize> = std::collections::BTreeMap::new();
+        for task in &cancelled_tasks {
+            *by_chat.entry(task.chat_id).or_insert(0) += 1;
+        }
+        info!(
+            tasks = cancelled_tasks.len(),
+            chats = by_chat.len(),
+            reason = shutdown_reason,
+            "Notifying chats of cancelled active tasks"
+        );
+        for (chat_id, count) in by_chat {
+            let Some(peer) = leech.known_peer(chat_id).await else {
+                continue;
+            };
+            let notice = format!(
+                "Bot is <b>{shutdown_reason}</b>. Cancelled <b>{count}</b> active task(s); incomplete task records are preserved."
+            );
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                client.send_message(peer, html_message(&notice)),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    warn!(chat_id, error = %redact_error(&err, &secrets), "failed to send shutdown notice");
+                }
+                Err(err) => {
+                    warn!(chat_id, error = %err, "timed out sending shutdown notice");
+                }
+            }
+        }
+    }
+
+    let aborted =
+        shutdown::drain_join_set(&mut handler_tasks, shutdown::SHUTDOWN_DRAIN_TIMEOUT).await;
+    if aborted > 0 {
+        warn!(
+            aborted,
+            "exited shutdown drain with aborted handler task(s)"
+        );
+    }
+
     if let Err(err) = updates.sync_update_state().await {
-        warn!(error = %redact_error(&err, &secrets), "failed to sync update state");
+        warn!(error = %redact_error(&err, &secrets), "failed to save Telegram session state");
+    } else {
+        info!("Saved Telegram session update state.");
     }
     handle.quit();
     let _ = pool_task.await;
-    while handler_tasks.join_next().await.is_some() {}
 
     drop(access_store);
     drop(settings_store);

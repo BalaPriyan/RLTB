@@ -242,7 +242,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         runner,
         updates,
         handle,
-    } = SenderPool::new(session, config.telegram_api);
+    } = SenderPool::new(Arc::clone(&session), config.telegram_api);
     let client = Client::new(handle.clone());
     let pool_task = tokio::spawn(runner.run());
 
@@ -296,7 +296,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
     access_store.merge_from_db().await;
     let ctx = Arc::new(BotContext::new(
         config.access,
-        bot_username,
+        bot_username.clone(),
         config.cmd_suffix.clone(),
     ));
     register_bot_commands(&client, &config.cmd_suffix, &secrets).await;
@@ -335,6 +335,8 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         Arc::clone(&status_ui),
         Arc::clone(&secrets),
     ));
+    settings_store.set_bot_username(bot_username).await;
+    settings_store.set_session(session).await;
     settings_store.load_users_from_db().await;
     let rss = Arc::new(RssManager::new(
         db.clone(),
