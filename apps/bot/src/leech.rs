@@ -346,9 +346,10 @@ impl LeechManager {
     ) -> Self {
         Self {
             http_client: http.clone(),
-            engine: HttpDownloader::new(http),
+            engine: HttpDownloader::new(http.clone()),
             torrent_engine: Arc::new(TorrentEngine::new(
                 PathBuf::from(DOWNLOAD_ROOT).join(".rqbit_session"),
+                http,
             )),
             status_ui,
             settings_store,

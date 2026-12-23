@@ -23,6 +23,9 @@ pub fn create_client() -> Result<Client, BotError> {
 /// Extract metadata (single video or playlist) via `rdlp`.
 pub async fn extract_any(client: &Client, url: &str) -> Result<Extracted, BotError> {
     let valid_url = validate_media_url(url)?;
+    mltb_security::ensure_public_url(valid_url, 80, mltb_security::allow_private_urls_from_env())
+        .await
+        .map_err(BotError::Download)?;
     client
         .extract(valid_url)
         .await
@@ -75,4 +78,23 @@ where
     F: Fn(&::rdlp::Progress) + Send + Sync + 'static,
 {
     Arc::new(f)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn extract_any_rejects_loopback_and_localhost() {
+        let client = create_client().unwrap();
+        for url in [
+            "http://127.0.0.1:8080/video",
+            "http://localhost/video",
+            "https://169.254.169.254/latest/meta-data/",
+        ] {
+            let err = extract_any(&client, url).await.unwrap_err().to_string();
+            assert!(err.contains("SSRF"), "expected SSRF error for {url}: {err}");
+        }
+    }
 }

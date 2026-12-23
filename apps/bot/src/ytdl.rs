@@ -398,6 +398,24 @@ impl YtdlManager {
             let _ = message.reply(html_message(&safe_err)).await;
             return;
         }
+        if let Err(err) =
+            mltb_security::ensure_public_url(&url, 80, mltb_security::allow_private_urls_from_env())
+                .await
+        {
+            let err_s = escape_html(&err);
+            let text = tpl.render("common.error_prefix", &[("error", &err_s)]);
+            let _ = message.reply(html_message(&text)).await;
+            return;
+        }
+        if let Err(err) =
+            mltb_security::ensure_public_url(&url, 80, mltb_security::allow_private_urls_from_env())
+                .await
+        {
+            let err_s = escape_html(&err);
+            let text = tpl.render("common.error_prefix", &[("error", &err_s)]);
+            let _ = message.reply(html_message(&text)).await;
+            return;
+        }
 
         let extracted = match extract_any(&self.rdlp, &url).await {
             Ok(ex) => ex,
