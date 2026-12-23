@@ -17,8 +17,9 @@ mod ytdl;
 
 use tracing::error;
 
-#[tokio::main]
-async fn main() {
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() {
     let _ = dotenvy::dotenv();
     let log_file = std::env::var("LOG_FILE")
         .ok()
@@ -29,7 +30,19 @@ async fn main() {
         Some(&log_file),
     );
 
-    if let Err(err) = run().await {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_STACK_BYTES)
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            error!(error = %err, "failed to initialize Tokio runtime");
+            std::process::exit(1);
+        }
+    };
+
+    if let Err(err) = runtime.block_on(run()) {
         error!(error = %err, "bot exited with error");
         std::process::exit(1);
     }
