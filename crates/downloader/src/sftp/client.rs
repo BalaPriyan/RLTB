@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use mltb_core::BotError;
@@ -38,13 +38,35 @@ pub struct SftpDownloadResult {
     pub elapsed: Duration,
 }
 
+const REJECT_NONE: u8 = 0;
+const REJECT_UNPINNED: u8 = 1;
+const REJECT_UNREADABLE: u8 = 2;
+const REJECT_MISMATCH: u8 = 3;
+
+/// Return `true` when `SFTP_ALLOW_UNKNOWN_HOSTS` is explicitly enabled (`true`/`1`/`yes`/`on`).
+/// Defaults to `false` (fail-closed).
+#[must_use]
+pub fn allow_unknown_hosts_from_env() -> bool {
+    std::env::var("SFTP_ALLOW_UNKNOWN_HOSTS")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
+}
+
 struct SshClientHandler {
     host: String,
     port: u16,
     known_hosts: Option<String>,
+    allow_unknown_hosts: bool,
+    reject_reason: Arc<AtomicU8>,
 }
 
-/// Check whether `server_openssh` (`"<type> <base64>"`) matches `host`/`port` inside OpenSSH `known_hosts`.
+/// Check whether `server_openssh` (`"<type> <base64>"`) matches `host`/`port` inside OpenSSH
+/// `known_hosts` (supporting both plaintext and hashed `|1|<salt>|<hmac-sha1>` entries).
 #[must_use]
 pub fn verify_known_hosts(contents: &str, host: &str, port: u16, server_openssh: &str) -> bool {
     let mut parts = server_openssh.split_whitespace();
@@ -52,6 +74,8 @@ pub fn verify_known_hosts(contents: &str, host: &str, port: u16, server_openssh:
         return false;
     };
     let host_port_bracketed = format!("[{host}]:{port}");
+    let host_lower = host.to_ascii_lowercase();
+    let bracketed_lower = host_port_bracketed.to_ascii_lowercase();
     for raw_line in contents.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -64,13 +88,185 @@ pub fn verify_known_hosts(contents: &str, host: &str, port: u16, server_openssh:
             continue;
         };
         let host_matched = hosts_field.split(',').any(|entry| {
-            entry.eq_ignore_ascii_case(host) || entry.eq_ignore_ascii_case(&host_port_bracketed)
+            if entry.starts_with("|1|") {
+                matches_hashed_known_host(entry, host, &host_port_bracketed)
+                    || matches_hashed_known_host(entry, &host_lower, &bracketed_lower)
+            } else {
+                entry.eq_ignore_ascii_case(host) || entry.eq_ignore_ascii_case(&host_port_bracketed)
+            }
         });
         if host_matched && algo == srv_algo && b64 == srv_b64 {
             return true;
         }
     }
     false
+}
+
+fn matches_hashed_known_host(entry: &str, host: &str, bracketed: &str) -> bool {
+    let mut parts = entry.split('|');
+    // Format: |1|<base64_salt>|<base64_hmac_sha1>
+    let (Some(""), Some("1"), Some(salt_b64), Some(hash_b64), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    let (Some(salt), Some(expected)) = (decode_base64(salt_b64), decode_base64(hash_b64)) else {
+        return false;
+    };
+    if expected.len() != 20 {
+        return false;
+    }
+    let h1 = hmac_sha1(&salt, host.as_bytes());
+    let h2 = hmac_sha1(&salt, bracketed.as_bytes());
+    ct_eq(&h1, &expected) || ct_eq(&h2, &expected)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        key_block[..20].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(message);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = [0u8; 84];
+    for (i, &b) in key_block.iter().enumerate() {
+        outer[i] = b ^ 0x5c;
+    }
+    outer[64..].copy_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+/// Pure-Rust FIPS 180-4 SHA-1 used solely for OpenSSH `known_hosts` `|1|` HMAC-SHA1 verification.
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xefcd_ab89;
+    let mut h2: u32 = 0x98ba_dcfe;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xc3d2_e1f0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            let base = i * 4;
+            *slot = u32::from_be_bytes([
+                chunk[base],
+                chunk[base + 1],
+                chunk[base + 2],
+                chunk[base + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &word) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdc),
+                _ => (b ^ c ^ d, 0xca62_c1d6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(word);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+fn check_host_key_policy(
+    known_hosts: Option<&str>,
+    allow_unknown_hosts: bool,
+    host: &str,
+    port: u16,
+) -> Result<(), String> {
+    if known_hosts.is_none() && !allow_unknown_hosts {
+        return Err(format!(
+            "SFTP host key verification is required for {host}:{port}. Set SFTP_KNOWN_HOSTS to your OpenSSH known_hosts file (or set SFTP_ALLOW_UNKNOWN_HOSTS=true to allow unpinned hosts)."
+        ));
+    }
+    Ok(())
 }
 
 impl client::Handler for SshClientHandler {
@@ -81,22 +277,35 @@ impl client::Handler for SshClientHandler {
         server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let Some(ref path) = self.known_hosts else {
+            if self.allow_unknown_hosts {
+                warn!(
+                    host = %self.host,
+                    port = self.port,
+                    "SFTP_ALLOW_UNKNOWN_HOSTS=true; accepting unpinned SSH host key"
+                );
+                return Ok(true);
+            }
+            self.reject_reason.store(REJECT_UNPINNED, Ordering::Relaxed);
             warn!(
                 host = %self.host,
                 port = self.port,
-                "SFTP_KNOWN_HOSTS not set; accepting unpinned SSH host key"
+                "SFTP_KNOWN_HOSTS not set and SFTP_ALLOW_UNKNOWN_HOSTS is false; rejecting SSH connection"
             );
-            return Ok(true);
+            return Ok(false);
         };
         let Ok(contents) = tokio::fs::read_to_string(path).await else {
+            self.reject_reason
+                .store(REJECT_UNREADABLE, Ordering::Relaxed);
             warn!(path = %path, "failed to read SFTP_KNOWN_HOSTS; rejecting SSH connection");
             return Ok(false);
         };
         let Ok(openssh) = server_public_key.public_key().to_openssh() else {
+            self.reject_reason.store(REJECT_MISMATCH, Ordering::Relaxed);
             return Ok(false);
         };
         let ok = verify_known_hosts(&contents, &self.host, self.port, &openssh);
         if !ok {
+            self.reject_reason.store(REJECT_MISMATCH, Ordering::Relaxed);
             warn!(
                 host = %self.host,
                 port = self.port,
@@ -150,27 +359,59 @@ where
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let allow_unknown_hosts = allow_unknown_hosts_from_env();
+    check_host_key_policy(
+        known_hosts.as_deref(),
+        allow_unknown_hosts,
+        &target.host,
+        target.port,
+    )
+    .map_err(BotError::Download)?;
+
     let mut session = None;
     let mut last_err = None;
+    let reject_reason = Arc::new(AtomicU8::new(REJECT_NONE));
     for &addr in &addrs {
+        reject_reason.store(REJECT_NONE, Ordering::Relaxed);
         let sh = SshClientHandler {
             host: target.host.clone(),
             port: target.port,
             known_hosts: known_hosts.clone(),
+            allow_unknown_hosts,
+            reject_reason: Arc::clone(&reject_reason),
         };
         match client::connect(Arc::clone(&config), addr, sh).await {
             Ok(s) => {
                 session = Some(s);
                 break;
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                last_err = Some(e);
+                if reject_reason.load(Ordering::Relaxed) != REJECT_NONE {
+                    break;
+                }
+            }
         }
     }
     let Some(mut session) = session else {
-        return Err(BotError::Download(match last_err {
-            Some(e) => format!("SFTP SSH connect failed: {e}"),
-            None => "SFTP SSH connect failed: no resolved addresses".to_owned(),
-        }));
+        let msg = match reject_reason.load(Ordering::Relaxed) {
+            REJECT_UNPINNED => format!(
+                "SFTP host key verification is required for {}:{}. Set SFTP_KNOWN_HOSTS (or SFTP_ALLOW_UNKNOWN_HOSTS=true).",
+                target.host, target.port
+            ),
+            REJECT_UNREADABLE => {
+                "SFTP connection rejected: could not read SFTP_KNOWN_HOSTS file.".to_owned()
+            }
+            REJECT_MISMATCH => format!(
+                "SFTP server host key rejected: key for {}:{} does not match SFTP_KNOWN_HOSTS.",
+                target.host, target.port
+            ),
+            _ => match last_err {
+                Some(e) => format!("SFTP SSH connect failed: {e}"),
+                None => "SFTP SSH connect failed: no resolved addresses".to_owned(),
+            },
+        };
+        return Err(BotError::Download(msg));
     };
 
     let auth_res = session
@@ -321,5 +562,89 @@ mod tests {
             .await;
             assert!(res.is_err(), "expected rejection for {url}");
         }
+    }
+
+    #[test]
+    fn hmac_sha1_matches_rfc2202_vector() {
+        let mac = hmac_sha1(b"Jefe", b"what do ya want for nothing?");
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+    }
+
+    #[test]
+    fn verifies_hashed_known_hosts_entries() {
+        let salt: [u8; 20] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
+        ];
+        fn b64_encode(data: &[u8]) -> String {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in data.chunks(3) {
+                let b0 = chunk[0];
+                let b1 = chunk.get(1).copied().unwrap_or(0);
+                let b2 = chunk.get(2).copied().unwrap_or(0);
+                out.push(T[(b0 >> 2) as usize] as char);
+                out.push(T[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    T[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    T[(b2 & 0x3f) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+
+        let host_mac = hmac_sha1(&salt, b"hashed.example.com");
+        let port_mac = hmac_sha1(&salt, b"[alt.example.com]:2222");
+        let kh = format!(
+            "|1|{}|{} ssh-ed25519 AAAAC3HashedKey\n|1|{}|{} ssh-ed25519 AAAAC3AltHashed\n",
+            b64_encode(&salt),
+            b64_encode(&host_mac),
+            b64_encode(&salt),
+            b64_encode(&port_mac),
+        );
+        assert!(verify_known_hosts(
+            &kh,
+            "hashed.example.com",
+            22,
+            "ssh-ed25519 AAAAC3HashedKey"
+        ));
+        assert!(verify_known_hosts(
+            &kh,
+            "alt.example.com",
+            2222,
+            "ssh-ed25519 AAAAC3AltHashed"
+        ));
+        assert!(!verify_known_hosts(
+            &kh,
+            "wrong.example.com",
+            22,
+            "ssh-ed25519 AAAAC3HashedKey"
+        ));
+        assert!(!verify_known_hosts(
+            &kh,
+            "hashed.example.com",
+            22,
+            "ssh-ed25519 AAAAC3WrongKey"
+        ));
+    }
+
+    #[test]
+    fn host_key_policy_rejects_unpinned_by_default_without_leaking_creds() {
+        let err = check_host_key_policy(None, false, "files.example.com", 22)
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("SFTP_KNOWN_HOSTS"));
+        assert!(err.contains("SFTP_ALLOW_UNKNOWN_HOSTS"));
+        assert!(err.contains("files.example.com:22"));
+        assert!(check_host_key_policy(None, true, "files.example.com", 22).is_ok());
+        assert!(check_host_key_policy(Some("/path/known_hosts"), false, "h", 22).is_ok());
     }
 }
