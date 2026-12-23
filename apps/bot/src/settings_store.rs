@@ -118,7 +118,7 @@ impl RuntimeSettings {
             as_document: self.as_document,
             leech_filename_prefix: self.leech_filename_prefix.clone(),
             leech_dump_chat: self.leech_dump_chat,
-            leech_split_size: self.leech_split_size,
+            leech_split_size: mltb_config::resolve_leech_split_size(self.leech_split_size),
             equal_splits: self.equal_splits,
             split_ext_suffix: self.split_ext_suffix,
             excluded_extensions: parse_extensions(&self.excluded_extensions),
@@ -181,7 +181,8 @@ impl UserSettings {
             leech_split_size: doc
                 .get_i64("LEECH_SPLIT_SIZE")
                 .ok()
-                .and_then(|v| u64::try_from(v).ok()),
+                .and_then(|v| u64::try_from(v).ok())
+                .map(mltb_config::resolve_leech_split_size),
             name_substitute: doc.get_str("NAME_SUBSTITUTE").ok().map(str::to_owned),
             excluded_extensions: doc.get_str("EXCLUDED_EXTENSIONS").ok().map(str::to_owned),
             included_extensions: doc.get_str("INCLUDED_EXTENSIONS").ok().map(str::to_owned),
@@ -285,7 +286,7 @@ pub fn merge_transfer_settings(
             base.leech_dump_chat = v;
         }
         if let Some(v) = u.leech_split_size {
-            base.leech_split_size = v;
+            base.leech_split_size = mltb_config::resolve_leech_split_size(v);
         }
         if let Some(ref v) = u.excluded_extensions {
             base.excluded_extensions = parse_extensions(v);
@@ -501,11 +502,16 @@ impl SettingsStore {
                 let n = if val == "-" {
                     0
                 } else {
-                    val.parse::<u64>()
-                        .map_err(|_| "Enter bytes (0 or - to disable)".to_owned())?
+                    val.parse::<u64>().map_err(|_| {
+                        format!(
+                            "Enter bytes (0 or - for auto, max {})",
+                            mltb_config::MAX_BOT_UPLOAD_BYTES
+                        )
+                    })?
                 };
-                g.leech_split_size = n;
-                n.to_string()
+                let resolved = mltb_config::resolve_leech_split_size(n);
+                g.leech_split_size = resolved;
+                resolved.to_string()
             }
             "EXCLUDED_EXTENSIONS" => {
                 g.excluded_extensions = clear_if_dash(val);
@@ -755,10 +761,13 @@ impl SettingsStore {
                 entry.leech_split_size = if val == "-" {
                     None
                 } else {
-                    Some(
-                        val.parse::<u64>()
-                            .map_err(|_| "Enter bytes or - to reset".to_owned())?,
-                    )
+                    let n = val.parse::<u64>().map_err(|_| {
+                        format!(
+                            "Enter bytes (0 for auto, - to reset, max {})",
+                            mltb_config::MAX_BOT_UPLOAD_BYTES
+                        )
+                    })?;
+                    Some(mltb_config::resolve_leech_split_size(n))
                 };
                 entry
                     .leech_split_size
@@ -941,9 +950,10 @@ impl SettingsStore {
         let eff_dump = u
             .and_then(|x| x.leech_dump_chat)
             .unwrap_or(g.leech_dump_chat);
-        let eff_split = u
-            .and_then(|x| x.leech_split_size)
-            .unwrap_or(g.leech_split_size);
+        let eff_split = mltb_config::resolve_leech_split_size(
+            u.and_then(|x| x.leech_split_size)
+                .unwrap_or(g.leech_split_size),
+        );
         let eff_excl = u
             .and_then(|x| x.excluded_extensions.as_deref())
             .unwrap_or(&g.excluded_extensions);
@@ -1434,6 +1444,50 @@ mod tests {
         assert_eq!(eff.leech_filename_prefix, "[ME] ");
         assert_eq!(eff.leech_split_size, 1_000_000);
         assert!(eff.excluded_extensions.contains("exe"));
+    }
+
+    #[test]
+    fn clamps_bot_and_user_split_size_to_bot_upload_limit() {
+        let limit = mltb_config::MAX_BOT_UPLOAD_BYTES;
+        let mut global = sample_global();
+        global.leech_split_size = 0;
+        assert_eq!(global.to_transfer_settings().leech_split_size, limit);
+        assert_eq!(
+            merge_transfer_settings(&global, None).leech_split_size,
+            limit
+        );
+
+        global.leech_split_size = limit + 500;
+        assert_eq!(global.to_transfer_settings().leech_split_size, limit);
+
+        let user_zero = UserSettings {
+            leech_split_size: Some(0),
+            ..UserSettings::default()
+        };
+        assert_eq!(
+            merge_transfer_settings(&global, Some(&user_zero)).leech_split_size,
+            limit
+        );
+
+        let user_over = UserSettings {
+            leech_split_size: Some(limit + 1),
+            ..UserSettings::default()
+        };
+        assert_eq!(
+            merge_transfer_settings(&global, Some(&user_over)).leech_split_size,
+            limit
+        );
+
+        let user_doc = doc! { "LEECH_SPLIT_SIZE": (limit + 1) as i64 };
+        assert_eq!(
+            UserSettings::from_doc(&user_doc).leech_split_size,
+            Some(limit)
+        );
+        let user_zero_doc = doc! { "LEECH_SPLIT_SIZE": 0_i64 };
+        assert_eq!(
+            UserSettings::from_doc(&user_zero_doc).leech_split_size,
+            Some(limit)
+        );
     }
 
     #[test]

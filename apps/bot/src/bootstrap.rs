@@ -16,7 +16,7 @@ use mltb_database::{MongoDatabase, bot_id_from_token, bson::doc};
 use mltb_downloader::rdlp::create_client as create_rdlp_client;
 use mltb_scheduler::TaskManager;
 use mltb_security::redact_error;
-use mltb_telegram::open_sqlite_session;
+use mltb_telegram::MongoSession;
 use tokio::sync::mpsc::Receiver;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -76,6 +76,7 @@ fn build_non_secret_config_doc(config: &Config) -> mltb_database::bson::Document
         "SPLIT_EXT_SUFFIX": config.split_ext_suffix,
         "EXCLUDED_EXTENSIONS": excluded.join(" "),
         "INCLUDED_EXTENSIONS": included.join(" "),
+        "NAME_SUBSTITUTE": format_name_sub_rules(&config.name_substitute),
         "QUEUE_ALL": i64::try_from(config.queue_all).unwrap_or(0),
         "QUEUE_DOWNLOAD": i64::try_from(config.queue_download).unwrap_or(0),
         "QUEUE_UPLOAD": i64::try_from(config.queue_upload).unwrap_or(0),
@@ -113,13 +114,16 @@ fn apply_db_config_overrides(config: &mut Config, doc: &mltb_database::bson::Doc
     if let Ok(v) = doc.get_i64("LEECH_SPLIT_SIZE")
         && let Ok(n) = u64::try_from(v)
     {
-        config.leech_split_size = n;
+        config.leech_split_size = mltb_config::resolve_leech_split_size(n);
     }
     if let Ok(v) = doc.get_bool("EQUAL_SPLITS") {
         config.equal_splits = v;
     }
     if let Ok(v) = doc.get_bool("SPLIT_EXT_SUFFIX") {
         config.split_ext_suffix = v;
+    }
+    if let Ok(v) = doc.get_str("NAME_SUBSTITUTE") {
+        config.name_substitute = mltb_config::environment::parse_name_substitutions(v);
     }
     if let Ok(v) = doc.get_i64("QUEUE_ALL")
         && let Ok(n) = usize::try_from(v)
@@ -221,7 +225,19 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         config.database_url.clone(),
     ]);
 
-    let session = open_sqlite_session(&config.session_file).await?;
+    let db_bot_id = bot_id_from_token(&config.bot_token);
+    let db = Arc::new(
+        MongoDatabase::connect(
+            &config.database_url,
+            &config.database_name,
+            db_bot_id,
+            Arc::clone(&secrets),
+        )
+        .await?,
+    );
+    sync_settings_with_db(&db, &mut config).await;
+
+    let session = MongoSession::load(Arc::clone(&db)).await?;
     let SenderPool {
         runner,
         updates,
@@ -252,34 +268,13 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
     info!(
         bot_id,
         username = %bot_username,
-        session = %config.session_file,
+        database = %config.database_name,
         status_interval_secs = config.status_update_interval,
         log_file = %config.log_file,
-        "Bot started (MTProto / grammers)! Waiting for commands (Ctrl+C to stop)..."
+        "Bot started (MTProto / grammers + MongoSession)! Waiting for commands (Ctrl+C to stop)..."
     );
 
-    let db = if !config.database_url.trim().is_empty() {
-        let db_bot_id = bot_id_from_token(&config.bot_token);
-        match MongoDatabase::connect(
-            &config.database_url,
-            &config.database_name,
-            db_bot_id,
-            Arc::clone(&secrets),
-        )
-        .await
-        {
-            Ok(conn) => {
-                sync_settings_with_db(&conn, &mut config).await;
-                Some(Arc::new(conn))
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "MongoDB unavailable; falling back to local access.json");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let db = Some(db);
 
     let access_path = data_file_path(&config.session_file, "access.json");
     let restart_marker = data_file_path(&config.session_file, ".restartmsg");
@@ -476,12 +471,14 @@ mod tests {
             "STATUS_LIMIT": 8_i64,
             "AS_DOCUMENT": true,
             "INCOMPLETE_TASK_NOTIFIER": true,
+            "NAME_SUBSTITUTE": "foo/bar/s",
             "BOT_TOKEN": "hijack",
         };
         apply_db_config_overrides(&mut cfg, &overrides);
         assert_eq!(cfg.status_limit, 8);
         assert!(cfg.as_document);
         assert!(cfg.incomplete_task_notifier);
+        assert_eq!(format_name_sub_rules(&cfg.name_substitute), "foo/bar/s");
         assert_eq!(cfg.bot_token, "7480227009:super_secret_token");
     }
 }

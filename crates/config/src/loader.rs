@@ -25,6 +25,24 @@ pub const DEFAULT_RSS_DELAY: u64 = 600;
 /// Default log file path served by `/log`.
 pub const DEFAULT_LOG_FILE: &str = "log.txt";
 
+/// Maximum single-file upload size for Telegram MTProto bot uploads.
+///
+/// `grammers-client 0.12.0` uses `MAX_CHUNK_SIZE = 512 KiB` and enforces no client-side cap;
+/// Telegram's `upload.saveBigFilePart` limit for non-Premium accounts/bots is `4000` parts
+/// (`4000 * 512 * 1024 = 2,097,152,000` bytes / `2000 MiB`, matching Python's `MAX_SPLIT_SIZE`).
+pub const MAX_BOT_UPLOAD_BYTES: u64 = 4_000 * 512 * 1024;
+
+/// Resolve `LEECH_SPLIT_SIZE`: `0` selects automatic splitting at [`MAX_BOT_UPLOAD_BYTES`],
+/// and values above the bot upload limit are clamped down to [`MAX_BOT_UPLOAD_BYTES`].
+#[must_use]
+pub const fn resolve_leech_split_size(bytes: u64) -> u64 {
+    if bytes == 0 || bytes > MAX_BOT_UPLOAD_BYTES {
+        MAX_BOT_UPLOAD_BYTES
+    } else {
+        bytes
+    }
+}
+
 /// Runtime configuration shared across `mltb-bot`.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -34,7 +52,7 @@ pub struct Config {
     pub telegram_hash: String,
     /// Telegram Bot token from `@BotFather`.
     pub bot_token: String,
-    /// SQLite session file path for MTProto auth & update state.
+    /// Local file path prefix used for runtime marker/fallback files (MTProto session is in MongoDB).
     pub session_file: String,
     /// Owner, sudo, and authorized chat access policy.
     pub access: AccessPolicy,
@@ -52,7 +70,7 @@ pub struct Config {
     pub leech_filename_prefix: String,
     /// Optional numeric dump chat ID for uploaded files (`0` = same chat).
     pub leech_dump_chat: i64,
-    /// Optional maximum split size in bytes (`0` = disabled).
+    /// Maximum split size in bytes (resolved to `MAX_BOT_UPLOAD_BYTES` when `0` or too large).
     pub leech_split_size: u64,
     /// Split oversized files into equal-sized parts when `true`.
     pub equal_splits: bool,
@@ -125,7 +143,12 @@ impl Config {
             as_document: environment::bool_from_env("AS_DOCUMENT", false)?,
             leech_filename_prefix: optional_env!("LEECH_FILENAME_PREFIX", ""),
             leech_dump_chat: parse_env!("LEECH_DUMP_CHAT", i64, 0, BotError::Config)?,
-            leech_split_size: parse_env!("LEECH_SPLIT_SIZE", u64, 0, BotError::Config)?,
+            leech_split_size: resolve_leech_split_size(parse_env!(
+                "LEECH_SPLIT_SIZE",
+                u64,
+                0,
+                BotError::Config
+            )?),
             equal_splits: environment::bool_from_env("EQUAL_SPLITS", false)?,
             split_ext_suffix: environment::bool_from_env("SPLIT_EXT_SUFFIX", false)?,
             excluded_extensions: environment::parse_extensions(&excluded_raw),
@@ -153,5 +176,30 @@ impl Config {
     #[must_use]
     pub fn is_authorized(&self, user_id: Option<i64>, chat_id: i64) -> bool {
         self.access.is_authorized(user_id, chat_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_leech_split_size_defaults_zero_and_clamps_above_limit() {
+        assert_eq!(MAX_BOT_UPLOAD_BYTES, 2_097_152_000);
+        assert_eq!(resolve_leech_split_size(0), MAX_BOT_UPLOAD_BYTES);
+        assert_eq!(resolve_leech_split_size(1), 1);
+        assert_eq!(
+            resolve_leech_split_size(MAX_BOT_UPLOAD_BYTES - 1),
+            MAX_BOT_UPLOAD_BYTES - 1
+        );
+        assert_eq!(
+            resolve_leech_split_size(MAX_BOT_UPLOAD_BYTES),
+            MAX_BOT_UPLOAD_BYTES
+        );
+        assert_eq!(
+            resolve_leech_split_size(MAX_BOT_UPLOAD_BYTES + 1),
+            MAX_BOT_UPLOAD_BYTES
+        );
+        assert_eq!(resolve_leech_split_size(u64::MAX), MAX_BOT_UPLOAD_BYTES);
     }
 }

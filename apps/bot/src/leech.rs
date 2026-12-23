@@ -649,7 +649,7 @@ impl LeechManager {
             effective.as_document = false;
         }
         if let Some(sp) = args.split_size {
-            effective.leech_split_size = sp;
+            effective.leech_split_size = mltb_config::resolve_leech_split_size(sp);
         }
         if args.split_ext_suffix {
             effective.split_ext_suffix = true;

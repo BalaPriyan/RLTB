@@ -11,4 +11,4 @@ pub use bot_client::{GrammersReplyTarget, extract_incoming};
 pub use flood_wait::{flood_wait_delay, parse_flood_wait_secs, retry_on_flood_wait};
 pub use html::{html_message, parse_html_entities};
 pub use keyboards::{ButtonMaker, ButtonPosition};
-pub use session::open_sqlite_session;
+pub use session::MongoSession;

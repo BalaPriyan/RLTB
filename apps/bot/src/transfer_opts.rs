@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use mltb_config::NameSubRule;
+use mltb_config::{NameSubRule, resolve_leech_split_size};
 use mltb_core::BotError;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -223,13 +223,17 @@ pub fn is_extension_allowed(
 }
 
 /// Compute part sizes for splitting `total_bytes` given `max_part` and `equal_splits`.
+///
+/// `max_part == 0` selects automatic splitting at [`mltb_config::MAX_BOT_UPLOAD_BYTES`], and
+/// values above the bot upload limit are clamped down to it.
 #[must_use]
 pub fn plan_split_sizes(total_bytes: u64, max_part: u64, equal_splits: bool) -> Vec<u64> {
-    if max_part == 0 || total_bytes <= max_part {
+    let limit = resolve_leech_split_size(max_part);
+    if total_bytes <= limit {
         return vec![total_bytes];
     }
     if equal_splits {
-        let count = total_bytes.div_ceil(max_part);
+        let count = total_bytes.div_ceil(limit);
         let base = total_bytes / count;
         let rem = total_bytes % count;
         (0..count).map(|i| base + u64::from(i < rem)).collect()
@@ -237,7 +241,7 @@ pub fn plan_split_sizes(total_bytes: u64, max_part: u64, equal_splits: bool) -> 
         let mut remaining = total_bytes;
         let mut parts = Vec::new();
         while remaining > 0 {
-            let take = remaining.min(max_part);
+            let take = remaining.min(limit);
             parts.push(take);
             remaining -= take;
         }
@@ -257,7 +261,8 @@ pub fn split_part_name(file_name: &str, part_num: usize, ext_suffix: bool) -> St
     }
 }
 
-/// Stream-split `path` into `out_dir` if its size exceeds `max_part_bytes` (`0` = disabled).
+/// Stream-split `path` into `out_dir` if its size exceeds `max_part_bytes`
+/// (`0` = automatic at [`mltb_config::MAX_BOT_UPLOAD_BYTES`]).
 ///
 /// Returns `[path]` unchanged when splitting is not needed.
 pub async fn split_file_if_needed(
@@ -267,14 +272,12 @@ pub async fn split_file_if_needed(
     equal_splits: bool,
     ext_suffix: bool,
 ) -> Result<Vec<PathBuf>, BotError> {
-    if max_part_bytes == 0 {
-        return Ok(vec![path.to_path_buf()]);
-    }
+    let limit = resolve_leech_split_size(max_part_bytes);
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot stat file for split: {e}")))?;
     let total = meta.len();
-    if total <= max_part_bytes {
+    if total <= limit {
         return Ok(vec![path.to_path_buf()]);
     }
 
@@ -282,7 +285,7 @@ pub async fn split_file_if_needed(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file.bin".to_owned());
-    let plan = plan_split_sizes(total, max_part_bytes, equal_splits);
+    let plan = plan_split_sizes(total, limit, equal_splits);
     let mut src = File::open(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot open file for split: {e}")))?;
@@ -365,6 +368,23 @@ mod tests {
         assert_eq!(split_part_name("movie.mkv", 1, true), "movie.mkv.001");
         assert_eq!(split_part_name("movie.mkv", 1, false), "movie.part001.mkv");
         assert_eq!(split_part_name("README", 2, false), "README.part002");
+    }
+
+    #[test]
+    fn split_plan_handles_below_at_and_above_bot_upload_limit() {
+        let limit = mltb_config::MAX_BOT_UPLOAD_BYTES;
+        assert_eq!(plan_split_sizes(limit - 1, 0, false), vec![limit - 1]);
+        assert_eq!(plan_split_sizes(limit, 0, false), vec![limit]);
+        assert_eq!(plan_split_sizes(limit + 1, 0, false), vec![limit, 1]);
+        assert_eq!(
+            plan_split_sizes(limit + 1, 0, true),
+            vec![limit / 2 + 1, limit / 2]
+        );
+        // Oversized configured limit is clamped to MAX_BOT_UPLOAD_BYTES.
+        assert_eq!(
+            plan_split_sizes(limit + 1, limit + 100, false),
+            vec![limit, 1]
+        );
     }
 
     #[tokio::test]

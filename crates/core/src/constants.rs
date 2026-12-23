@@ -12,5 +12,5 @@ pub const REFERENCE_REPO_URL: &str = "https://github.com/anasty17/mirror-leech-t
 /// Upstream code owner URL.
 pub const CODE_OWNER_URL: &str = "https://t.me/anas_tayyar";
 
-/// Default SQLite session filename for MTProto persistence.
+/// Default path prefix for local runtime marker files (MTProto session is stored in MongoDB).
 pub const DEFAULT_SESSION_FILE: &str = "bot.session";

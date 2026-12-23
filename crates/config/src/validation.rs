@@ -23,6 +23,12 @@ pub fn validate(config: &Config) -> Result<(), BotError> {
                 .into(),
         ));
     }
+    if config.database_url.trim().is_empty() {
+        return Err(BotError::Config(
+            "DATABASE_URL is required (SQLite has been removed; MongoDB stores session and bot data)"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -58,7 +64,7 @@ mod tests {
             queue_all: 0,
             queue_download: 0,
             queue_upload: 0,
-            database_url: String::new(),
+            database_url: "mongodb://localhost:27017".into(),
             database_name: "mltb".into(),
             incomplete_task_notifier: false,
             rss_delay: 600,
@@ -86,5 +92,16 @@ mod tests {
 
         cfg.access.owner_id = -5;
         assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_database_url() {
+        let mut cfg = base_config();
+        cfg.database_url = "   ".into();
+        let err = validate(&cfg)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("DATABASE_URL"), "unexpected error: {err}");
     }
 }

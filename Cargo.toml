@@ -26,7 +26,7 @@ dotenvy = "0.15.7"
 futures-util = "0.3.34"
 grammers-client = "0.12.0"
 grammers-mtsender = "0.12.0"
-grammers-session = "0.12.0"
+grammers-session = { version = "0.12.0", default-features = false }
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 mongodb = "3.11.0"
 rdlp = { version = "0.1.0", default-features = false }

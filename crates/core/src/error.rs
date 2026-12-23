@@ -16,7 +16,7 @@ pub enum BotError {
     #[error("telegram MTProto error: {0}")]
     MtProto(String),
 
-    /// Session storage (SQLite) error.
+    /// Session storage (MongoDB) error.
     #[error("session storage error: {0}")]
     Session(String),
 

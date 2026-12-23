@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use grammers_client::Client;
+use grammers_client::media::Attribute;
 use grammers_client::message::InputMessage;
 use grammers_session::types::PeerRef;
 use mltb_core::BotError;
@@ -58,15 +59,117 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
     }
 }
 
+/// Target Telegram upload media representation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadKind {
+    Photo,
+    Video,
+    File,
+}
+
+fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "jpg" | "jpeg" | "png" | "webp" | "bmp"
+            )
+        })
+}
+
 fn is_streamable_video(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "mp4" | "mkv" | "webm" | "mov"
+                "mp4" | "mkv" | "webm" | "mov" | "m4v" | "avi" | "flv" | "3gp"
             )
         })
+}
+
+fn choose_upload_kind(path: &Path, as_document: bool) -> UploadKind {
+    if as_document {
+        UploadKind::File
+    } else if is_image(path) {
+        UploadKind::Photo
+    } else if is_streamable_video(path) {
+        UploadKind::Video
+    } else {
+        UploadKind::File
+    }
+}
+
+fn video_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mkv") => "video/x-matroska",
+        Some("webm") => "video/webm",
+        Some("mov") => "video/quicktime",
+        Some("avi") => "video/x-msvideo",
+        Some("flv") => "video/x-flv",
+        Some("3gp") => "video/3gpp",
+        _ => "video/mp4",
+    }
+}
+
+/// Best-effort video metadata probe via `ffprobe`; falls back to `(0s, 0, 0)` if unavailable.
+async fn probe_video_meta(path: &Path) -> (Duration, i32, i32) {
+    let mut cmd = tokio::process::Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,duration",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1",
+    ])
+    .arg(path)
+    .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
+    let Ok(Ok(out)) = output else {
+        return (Duration::ZERO, 0, 0);
+    };
+    if !out.status.success() {
+        return (Duration::ZERO, 0, 0);
+    }
+    parse_ffprobe_kv(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_ffprobe_kv(text: &str) -> (Duration, i32, i32) {
+    let mut w = 0i32;
+    let mut h = 0i32;
+    let mut dur_secs = 0.0f64;
+    for line in text.lines() {
+        let Some((k, v)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        match k.trim() {
+            "width" if w == 0 => w = val.parse::<i32>().unwrap_or(0).max(0),
+            "height" if h == 0 => h = val.parse::<i32>().unwrap_or(0).max(0),
+            "duration" if dur_secs <= 0.0 => {
+                if let Ok(d) = val.parse::<f64>()
+                    && d.is_finite()
+                    && d > 0.0
+                {
+                    dur_secs = d;
+                }
+            }
+            _ => {}
+        }
+    }
+    (Duration::from_secs_f64(dur_secs), w, h)
 }
 
 async fn wait_cancelled(cancelled: Arc<AtomicBool>) {
@@ -187,11 +290,23 @@ where
         return Err(BotError::Upload("Stopped by User!".into()));
     }
 
+    let upload_kind = choose_upload_kind(path, options.as_document);
     let mut msg = InputMessage::new().text(caption).link_preview(false);
-    msg = if !options.as_document && is_streamable_video(path) {
-        msg.document(uploaded)
-    } else {
-        msg.file(uploaded)
+    msg = match upload_kind {
+        UploadKind::Photo => msg.photo(uploaded),
+        UploadKind::Video => {
+            let (duration, w, h) = probe_video_meta(path).await;
+            msg.mime_type(video_mime_type(path))
+                .document(uploaded)
+                .attribute(Attribute::Video {
+                    round_message: false,
+                    supports_streaming: true,
+                    duration,
+                    w,
+                    h,
+                })
+        }
+        UploadKind::File => msg.file(uploaded),
     };
 
     client.send_message(peer, msg).await.map_err(|e| {
@@ -232,7 +347,42 @@ mod tests {
     fn video_extension_detection() {
         assert!(is_streamable_video(Path::new("movie.MP4")));
         assert!(is_streamable_video(Path::new("clip.mkv")));
+        assert!(is_streamable_video(Path::new("clip.avi")));
         assert!(!is_streamable_video(Path::new("song.m4a")));
+        assert!(!is_streamable_video(Path::new("movie.mp4.001")));
+    }
+
+    #[test]
+    fn chooses_photo_video_or_file_respecting_as_document() {
+        assert_eq!(
+            choose_upload_kind(Path::new("pic.JPG"), false),
+            UploadKind::Photo
+        );
+        assert_eq!(
+            choose_upload_kind(Path::new("pic.png"), true),
+            UploadKind::File
+        );
+        assert_eq!(
+            choose_upload_kind(Path::new("clip.mp4"), false),
+            UploadKind::Video
+        );
+        assert_eq!(
+            choose_upload_kind(Path::new("clip.mp4"), true),
+            UploadKind::File
+        );
+        assert_eq!(
+            choose_upload_kind(Path::new("archive.zip"), false),
+            UploadKind::File
+        );
+        assert_eq!(
+            choose_upload_kind(Path::new("movie.mp4.001"), false),
+            UploadKind::File
+        );
+        assert_eq!(video_mime_type(Path::new("clip.MKV")), "video/x-matroska");
+        assert_eq!(
+            parse_ffprobe_kv("width=1920\nheight=1080\nduration=12.5\n"),
+            (Duration::from_secs_f64(12.5), 1920, 1080)
+        );
     }
 
     #[tokio::test]
