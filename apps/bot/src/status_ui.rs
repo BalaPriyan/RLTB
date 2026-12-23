@@ -484,7 +484,8 @@ impl StatusUi {
                 }
             }
         } else if let Some(reply_id) = message.reply_to_message_id() {
-            match self.tasks.get_by_mid(reply_id).await {
+            let chat_id = message.peer_id().bot_api_dialog_id().unwrap_or(0);
+            match self.tasks.get_by_mid(chat_id, reply_id).await {
                 Some(t) => t,
                 None => {
                     let _ = message
@@ -505,7 +506,7 @@ impl StatusUi {
             return;
         }
         task.cancel();
-        tracing::info!(gid = %task.gid, mid = task.mid, name = %task.name, "task cancellation requested");
+        tracing::info!(id = task.id, gid = %task.gid, mid = task.mid, name = %task.name, "task cancellation requested");
         let safe_name = escape_html(&task.name);
         let text = tpl.render("cancel.cancelling", &[("name", &safe_name)]);
         let _ = message.reply(html_message(&text)).await;
@@ -542,7 +543,8 @@ impl StatusUi {
                 }
             }
         } else if let Some(reply_id) = message.reply_to_message_id() {
-            match self.tasks.get_by_mid(reply_id).await {
+            let chat_id = message.peer_id().bot_api_dialog_id().unwrap_or(0);
+            match self.tasks.get_by_mid(chat_id, reply_id).await {
                 Some(t) => t,
                 None => {
                     let _ = message

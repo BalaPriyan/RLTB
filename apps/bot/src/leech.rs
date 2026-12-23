@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use grammers_client::Client;
@@ -47,16 +47,6 @@ use crate::transfer_opts::{
 
 const DOWNLOAD_ROOT: &str = "downloads";
 const MAX_BULK_LINKS: usize = 100;
-const BULK_ID_BASE: i32 = 1_000_000_000;
-static NEXT_BULK_TASK_ID: AtomicI32 = AtomicI32::new(BULK_ID_BASE);
-
-fn next_bulk_task_id() -> i32 {
-    let id = NEXT_BULK_TASK_ID.fetch_add(1, Ordering::Relaxed);
-    if id >= i32::MAX - 1024 {
-        NEXT_BULK_TASK_ID.store(BULK_ID_BASE, Ordering::Relaxed);
-    }
-    id
-}
 
 /// Parsed arguments for `/leech <url|magnet> [flags...]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -468,9 +458,9 @@ impl LeechManager {
                 let this = Arc::clone(&self);
                 let cli = client.clone();
                 let msg = message.clone();
-                let task_mid = next_bulk_task_id();
+                let cmd_mid = message.id();
                 tokio::spawn(async move {
-                    this.run_single(cli, msg, task_mid, child_args, None, None)
+                    this.run_single(cli, msg, cmd_mid, child_args, None, None)
                         .await;
                 });
             }
@@ -537,7 +527,7 @@ impl LeechManager {
         self: Arc<Self>,
         client: Client,
         message: GrMessage,
-        task_id: i32,
+        cmd_mid: i32,
         args: LeechArgs,
         torrent_bytes: Option<(String, Vec<u8>)>,
         tg_media: Option<(String, Media)>,
@@ -621,7 +611,7 @@ impl LeechManager {
 
         let chat_id = message.peer_id().bot_api_dialog_id().unwrap_or(0);
         let owner_uid = message.sender_id().and_then(|id| id.bot_api_dialog_id());
-        let gid = format!("d{task_id:x}");
+        let (task_id, gid) = self.status_ui.tasks.next_task_id();
         let out_dir = PathBuf::from(DOWNLOAD_ROOT).join(&gid);
         let cancelled = Arc::new(AtomicBool::new(false));
         let initial_status = if !args.force_dl && self.queues.has_download_limit() {
@@ -630,8 +620,9 @@ impl LeechManager {
             TaskStatus::Download
         };
         let task_rec = TaskRecord::new(
-            gid.clone(),
             task_id,
+            gid.clone(),
+            cmd_mid,
             chat_id,
             owner_uid,
             label,
@@ -668,7 +659,7 @@ impl LeechManager {
         }
 
         let incomplete_notifier = self.settings_store.incomplete_notifier().await;
-        let task_db_key = task_message_link(chat_id, task_id);
+        let task_db_key = task_message_link(chat_id, cmd_mid);
         if incomplete_notifier
             && let Some(db) = &self.db
             && let Some(link) = &task_db_key
@@ -693,8 +684,15 @@ impl LeechManager {
         {
             Ok(p) => p,
             Err(err) => {
-                self.finish_error(&message, task_id, chat_id, &out_dir, &err.to_string())
-                    .await;
+                self.finish_error(
+                    &message,
+                    task_id,
+                    cmd_mid,
+                    chat_id,
+                    &out_dir,
+                    &err.to_string(),
+                )
+                .await;
                 return;
             }
         };
@@ -721,8 +719,10 @@ impl LeechManager {
                             Ok(r) => r,
                             Err(err) => {
                                 let clean = redact_error(&err, &task_secrets);
-                                self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
-                                    .await;
+                                self.finish_error(
+                                    &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
+                                )
+                                .await;
                                 return;
                             }
                         };
@@ -798,8 +798,10 @@ impl LeechManager {
                         }
                         Err(err) => {
                             let clean = redact_error(&err, &task_secrets);
-                            self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
-                                .await;
+                            self.finish_error(
+                                &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -833,8 +835,10 @@ impl LeechManager {
                         Ok(d) => (d.name, "librqbit".to_owned(), d.files),
                         Err(err) => {
                             let clean = redact_error(&err, &task_secrets);
-                            self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
-                                .await;
+                            self.finish_error(
+                                &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -868,8 +872,10 @@ impl LeechManager {
                         Ok(d) => (d.file_name, "rust-ftp".to_owned(), vec![d.path]),
                         Err(err) => {
                             let clean = redact_error(&err, &task_secrets);
-                            self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
-                                .await;
+                            self.finish_error(
+                                &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -903,8 +909,10 @@ impl LeechManager {
                         Ok(d) => (d.file_name, "rust-sftp".to_owned(), vec![d.path]),
                         Err(err) => {
                             let clean = redact_error(&err, &task_secrets);
-                            self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
-                                .await;
+                            self.finish_error(
+                                &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
+                            )
+                            .await;
                             return;
                         }
                     }
@@ -916,8 +924,15 @@ impl LeechManager {
                     let safe = mltb_downloader::http::sanitize_filename(&fname);
                     let dest = out_dir.join(&safe);
                     if let Err(err) = tokio::fs::create_dir_all(&out_dir).await {
-                        self.finish_error(&message, task_id, chat_id, &out_dir, &err.to_string())
-                            .await;
+                        self.finish_error(
+                            &message,
+                            task_id,
+                            cmd_mid,
+                            chat_id,
+                            &out_dir,
+                            &err.to_string(),
+                        )
+                        .await;
                         return;
                     }
                     let total_opt = match &media {
@@ -930,6 +945,7 @@ impl LeechManager {
                             self.finish_error(
                                 &message,
                                 task_id,
+                                cmd_mid,
                                 chat_id,
                                 &out_dir,
                                 &err.to_string(),
@@ -948,6 +964,7 @@ impl LeechManager {
                             self.finish_error(
                                 &message,
                                 task_id,
+                                cmd_mid,
                                 chat_id,
                                 &out_dir,
                                 "Stopped by User!",
@@ -961,6 +978,7 @@ impl LeechManager {
                                     self.finish_error(
                                         &message,
                                         task_id,
+                                        cmd_mid,
                                         chat_id,
                                         &out_dir,
                                         &err.to_string(),
@@ -989,8 +1007,10 @@ impl LeechManager {
                             Ok(None) => break,
                             Err(err) => {
                                 let clean = redact_error(&err, &task_secrets);
-                                self.finish_error(&message, task_id, chat_id, &out_dir, &clean)
-                                    .await;
+                                self.finish_error(
+                                    &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
+                                )
+                                .await;
                                 return;
                             }
                         }
@@ -1015,6 +1035,7 @@ impl LeechManager {
             self.finish_error(
                 &message,
                 task_id,
+                cmd_mid,
                 chat_id,
                 &out_dir,
                 "no files left after extension filtering",
@@ -1036,8 +1057,15 @@ impl LeechManager {
             {
                 Ok(parts) => upload_queue.extend(parts),
                 Err(err) => {
-                    self.finish_error(&message, task_id, chat_id, &out_dir, &err.to_string())
-                        .await;
+                    self.finish_error(
+                        &message,
+                        task_id,
+                        cmd_mid,
+                        chat_id,
+                        &out_dir,
+                        &err.to_string(),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -1068,8 +1096,15 @@ impl LeechManager {
         {
             Ok(p) => p,
             Err(err) => {
-                self.finish_error(&message, task_id, chat_id, &out_dir, &err.to_string())
-                    .await;
+                self.finish_error(
+                    &message,
+                    task_id,
+                    cmd_mid,
+                    chat_id,
+                    &out_dir,
+                    &err.to_string(),
+                )
+                .await;
                 return;
             }
         };
@@ -1198,17 +1233,18 @@ impl LeechManager {
     async fn finish_error(
         &self,
         cmd_msg: &GrMessage,
-        task_id: i32,
+        task_id: u64,
+        cmd_mid: i32,
         chat_id: i64,
         out_dir: &PathBuf,
         err: &str,
     ) {
-        warn!(task_id, chat_id, error = %err, "leech task failed");
+        warn!(task_id, cmd_mid, chat_id, error = %err, "leech task failed");
         let _ = tokio::fs::remove_dir_all(out_dir).await;
         self.status_ui.tasks.remove(task_id).await;
         if self.settings_store.incomplete_notifier().await
             && let Some(db) = &self.db
-            && let Some(link) = task_message_link(chat_id, task_id)
+            && let Some(link) = task_message_link(chat_id, cmd_mid)
         {
             let _ = db.rm_complete_task(&link).await;
         }

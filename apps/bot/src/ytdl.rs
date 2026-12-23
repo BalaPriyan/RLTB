@@ -657,7 +657,7 @@ impl YtdlManager {
             },
         };
 
-        let gid = self.status_ui.tasks.next_gid();
+        let (task_id, gid) = self.status_ui.tasks.next_task_id();
         let cancelled = Arc::new(AtomicBool::new(false));
         let title = session.grouped.title.clone();
         let out_dir = PathBuf::from(DOWNLOAD_ROOT).join(&gid);
@@ -671,6 +671,7 @@ impl YtdlManager {
         };
 
         let task_rec = TaskRecord::new(
+            task_id,
             gid.clone(),
             mid,
             chat_id,
@@ -717,7 +718,7 @@ impl YtdlManager {
         {
             Ok(p) => p,
             Err(err) => {
-                self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
                     .await;
                 return;
             }
@@ -725,7 +726,7 @@ impl YtdlManager {
         if initial_status == TaskStatus::QueueDl {
             self.status_ui
                 .tasks
-                .set_status(mid, TaskStatus::Download, false)
+                .set_status(task_id, TaskStatus::Download, false)
                 .await;
             self.status_ui.update_status(chat_id, true).await;
         }
@@ -745,7 +746,9 @@ impl YtdlManager {
             let speed = p.speed;
             let eta = p.eta;
             rt_handle.spawn(async move {
-                tasks.update_progress(mid, done, total, speed, eta).await;
+                tasks
+                    .update_progress(task_id, done, total, speed, eta)
+                    .await;
                 status_ui.update_status(chat_id, false).await;
             });
         });
@@ -793,20 +796,21 @@ impl YtdlManager {
 
         let downloaded = match spawned {
             Err(err) => {
-                self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
                     .await;
                 return;
             }
             Ok(_) => match dl_rx.await {
                 Ok(Ok(done)) => done,
                 Ok(Err(err)) => {
-                    self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                    self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
                         .await;
                     return;
                 }
                 Err(_) => {
                     self.finish_error(
                         &cmd_msg,
+                        task_id,
                         mid,
                         chat_id,
                         &out_dir,
@@ -823,6 +827,7 @@ impl YtdlManager {
         if cancelled.load(Ordering::Relaxed) {
             self.finish_error(
                 &cmd_msg,
+                task_id,
                 mid,
                 chat_id,
                 &out_dir,
@@ -844,6 +849,7 @@ impl YtdlManager {
                 .unwrap_or("unknown");
             self.finish_error(
                 &cmd_msg,
+                task_id,
                 mid,
                 chat_id,
                 &out_dir,
@@ -868,7 +874,7 @@ impl YtdlManager {
         {
             Ok(p) => p,
             Err(err) => {
-                self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
                     .await;
                 return;
             }
@@ -898,7 +904,7 @@ impl YtdlManager {
         if self.queues.has_upload_limit() {
             self.status_ui
                 .tasks
-                .set_status(mid, TaskStatus::QueueUp, true)
+                .set_status(task_id, TaskStatus::QueueUp, true)
                 .await;
             self.status_ui.update_status(chat_id, true).await;
         }
@@ -910,7 +916,7 @@ impl YtdlManager {
         {
             Ok(p) => p,
             Err(err) => {
-                self.finish_error(&cmd_msg, mid, chat_id, &out_dir, &err.to_string())
+                self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
                     .await;
                 return;
             }
@@ -919,12 +925,12 @@ impl YtdlManager {
         // Transition to Upload inside the shared /status dashboard.
         self.status_ui
             .tasks
-            .set_status(mid, TaskStatus::Upload, true)
+            .set_status(task_id, TaskStatus::Upload, true)
             .await;
-        self.status_ui.tasks.set_tool(mid, "grammers").await;
+        self.status_ui.tasks.set_tool(task_id, "grammers").await;
         self.status_ui
             .tasks
-            .update_progress(mid, 0, Some(downloaded.file_size), 0.0, None)
+            .update_progress(task_id, 0, Some(downloaded.file_size), 0.0, None)
             .await;
         self.status_ui.update_status(chat_id, true).await;
 
@@ -979,7 +985,7 @@ impl YtdlManager {
                     async move {
                         tasks
                             .update_progress(
-                                mid,
+                                task_id,
                                 p.uploaded,
                                 Some(p.total),
                                 p.speed_bps,
@@ -1001,7 +1007,7 @@ impl YtdlManager {
         }
 
         let _ = tokio::fs::remove_dir_all(&out_dir).await;
-        self.status_ui.tasks.remove(mid).await;
+        self.status_ui.tasks.remove(task_id).await;
         if incomplete_notifier
             && let Some(db) = &self.db
             && let Some(link) = &task_db_key
@@ -1037,13 +1043,14 @@ impl YtdlManager {
     async fn finish_error(
         &self,
         cmd_msg: &GrMessage,
+        task_id: u64,
         mid: i32,
         chat_id: i64,
         out_dir: &PathBuf,
         err: &str,
     ) {
         let _ = tokio::fs::remove_dir_all(out_dir).await;
-        self.status_ui.tasks.remove(mid).await;
+        self.status_ui.tasks.remove(task_id).await;
         if self.settings_store.incomplete_notifier().await
             && let Some(db) = &self.db
             && let Some(link) = task_message_link(chat_id, mid)

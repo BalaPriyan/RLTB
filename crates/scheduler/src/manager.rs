@@ -32,8 +32,8 @@ pub struct OverviewStats {
 /// Thread-safe registry of all active tasks.
 #[derive(Default)]
 pub struct TaskManager {
-    tasks: RwLock<BTreeMap<i32, TaskRecord>>,
-    next_gid: AtomicU64,
+    tasks: RwLock<BTreeMap<u64, TaskRecord>>,
+    next_id: AtomicU64,
 }
 
 impl TaskManager {
@@ -43,27 +43,32 @@ impl TaskManager {
         Self::default()
     }
 
+    /// Allocate a unique internal task ID and matching short GID for folders/buttons.
+    pub fn next_task_id(&self) -> (u64, String) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        (id, format!("g{id:04x}"))
+    }
+
     /// Allocate a short unique GID suitable for Telegram callback payloads.
     pub fn next_gid(&self) -> String {
-        let id = self.next_gid.fetch_add(1, Ordering::Relaxed) + 1;
-        format!("g{id:04x}")
+        self.next_task_id().1
     }
 
     /// Register a new active task.
     pub async fn register(&self, record: TaskRecord) {
-        self.tasks.write().await.insert(record.mid, record);
+        self.tasks.write().await.insert(record.id, record);
     }
 
     /// Update live transfer progress for a task.
     pub async fn update_progress(
         &self,
-        mid: i32,
+        id: u64,
         processed_bytes: u64,
         total_bytes: Option<u64>,
         speed_bps: f64,
         eta_secs: Option<f64>,
     ) {
-        if let Some(task) = self.tasks.write().await.get_mut(&mid) {
+        if let Some(task) = self.tasks.write().await.get_mut(&id) {
             task.processed_bytes = processed_bytes;
             if total_bytes.is_some() {
                 task.total_bytes = total_bytes;
@@ -74,8 +79,8 @@ impl TaskManager {
     }
 
     /// Transition a task's status (and optionally reset progress counters).
-    pub async fn set_status(&self, mid: i32, status: TaskStatus, reset_progress: bool) {
-        if let Some(task) = self.tasks.write().await.get_mut(&mid) {
+    pub async fn set_status(&self, id: u64, status: TaskStatus, reset_progress: bool) {
+        if let Some(task) = self.tasks.write().await.get_mut(&id) {
             task.status = status;
             if reset_progress {
                 task.processed_bytes = 0;
@@ -86,16 +91,16 @@ impl TaskManager {
     }
 
     /// Update the active engine/tool label displayed in `/status`.
-    pub async fn set_tool(&self, mid: i32, tool: &'static str) {
-        if let Some(task) = self.tasks.write().await.get_mut(&mid) {
+    pub async fn set_tool(&self, id: u64, tool: &'static str) {
+        if let Some(task) = self.tasks.write().await.get_mut(&id) {
             task.tool = tool;
         }
     }
 
     /// Update the task display name shown in `/status` (e.g. after resolving a share URL).
-    pub async fn set_name(&self, mid: i32, name: String) {
+    pub async fn set_name(&self, id: u64, name: String) {
         if !name.trim().is_empty()
-            && let Some(task) = self.tasks.write().await.get_mut(&mid)
+            && let Some(task) = self.tasks.write().await.get_mut(&id)
             && task.name != name
         {
             task.name = name;
@@ -103,8 +108,8 @@ impl TaskManager {
     }
 
     /// Remove a finished or cancelled task.
-    pub async fn remove(&self, mid: i32) -> Option<TaskRecord> {
-        self.tasks.write().await.remove(&mid)
+    pub async fn remove(&self, id: u64) -> Option<TaskRecord> {
+        self.tasks.write().await.remove(&id)
     }
 
     /// Total number of active tasks.
@@ -127,9 +132,19 @@ impl TaskManager {
             .collect()
     }
 
-    /// Fetch a snapshot of a task by command message ID.
-    pub async fn get_by_mid(&self, mid: i32) -> Option<TaskRecord> {
-        self.tasks.read().await.get(&mid).cloned()
+    /// Fetch a snapshot of a task by unique internal task ID.
+    pub async fn get_by_id(&self, id: u64) -> Option<TaskRecord> {
+        self.tasks.read().await.get(&id).cloned()
+    }
+
+    /// Fetch a snapshot of a task by Telegram `(chat_id, message_id)`.
+    pub async fn get_by_mid(&self, chat_id: i64, mid: i32) -> Option<TaskRecord> {
+        self.tasks
+            .read()
+            .await
+            .values()
+            .find(|t| t.chat_id == chat_id && t.mid == mid)
+            .cloned()
     }
 
     /// Fetch a snapshot of a task by GID (case-insensitive).
@@ -235,13 +250,22 @@ mod tests {
 
     use super::*;
 
-    fn sample(mid: i32, gid: &str, uid: i64, status: TaskStatus, speed: f64) -> TaskRecord {
+    fn sample(
+        id: u64,
+        mid: i32,
+        chat_id: i64,
+        gid: &str,
+        uid: i64,
+        status: TaskStatus,
+        speed: f64,
+    ) -> TaskRecord {
         let mut t = TaskRecord::new(
+            id,
             gid.into(),
             mid,
-            100,
+            chat_id,
             Some(uid),
-            format!("item-{mid}.mp4"),
+            format!("item-{id}.mp4"),
             "rdlp",
             status,
             Arc::new(AtomicBool::new(false)),
@@ -255,9 +279,9 @@ mod tests {
     #[tokio::test]
     async fn registers_filters_overviews_and_cancels() {
         let mgr = TaskManager::new();
-        mgr.register(sample(1, "g0001", 10, TaskStatus::Download, 100.0))
+        mgr.register(sample(1, 1, 100, "g0001", 10, TaskStatus::Download, 100.0))
             .await;
-        mgr.register(sample(2, "g0002", 20, TaskStatus::Upload, 50.0))
+        mgr.register(sample(2, 2, 100, "g0002", 20, TaskStatus::Upload, 50.0))
             .await;
 
         assert_eq!(mgr.len().await, 2);
@@ -280,5 +304,70 @@ mod tests {
         assert!(!mgr.get_by_gid("g0002").await.unwrap().is_cancelled());
         assert_eq!(mgr.cancel_all(None, "All").await, 2);
         assert!(mgr.get_by_gid("g0002").await.unwrap().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn two_chats_with_same_message_id_do_not_collide() {
+        let mgr = TaskManager::new();
+        let (id_a, gid_a) = mgr.next_task_id();
+        let (id_b, gid_b) = mgr.next_task_id();
+        assert_ne!(id_a, id_b);
+        assert_ne!(gid_a, gid_b);
+
+        let chat_a = -1_001_111_111_111;
+        let chat_b = -1_002_222_222_222;
+        let shared_mid = 42;
+
+        mgr.register(sample(
+            id_a,
+            shared_mid,
+            chat_a,
+            &gid_a,
+            10,
+            TaskStatus::Download,
+            10.0,
+        ))
+        .await;
+        mgr.register(sample(
+            id_b,
+            shared_mid,
+            chat_b,
+            &gid_b,
+            20,
+            TaskStatus::Download,
+            20.0,
+        ))
+        .await;
+
+        assert_eq!(mgr.len().await, 2);
+
+        mgr.set_name(id_a, "chat-a.mkv".into()).await;
+        mgr.set_name(id_b, "chat-b.mkv".into()).await;
+        mgr.update_progress(id_a, 750, Some(1000), 15.0, Some(16.0))
+            .await;
+
+        let got_a = mgr.get_by_mid(chat_a, shared_mid).await.unwrap();
+        let got_b = mgr.get_by_mid(chat_b, shared_mid).await.unwrap();
+        assert_eq!(got_a.id, id_a);
+        assert_eq!(got_a.gid, gid_a);
+        assert_eq!(got_a.name, "chat-a.mkv");
+        assert_eq!(got_a.processed_bytes, 750);
+        assert_eq!(got_b.id, id_b);
+        assert_eq!(got_b.gid, gid_b);
+        assert_eq!(got_b.name, "chat-b.mkv");
+        assert_eq!(got_b.processed_bytes, 500);
+        assert!(
+            mgr.get_by_mid(-1_003_333_333_333, shared_mid)
+                .await
+                .is_none()
+        );
+
+        mgr.cancel_gid(&gid_a).await.unwrap();
+        assert!(mgr.get_by_id(id_a).await.unwrap().is_cancelled());
+        assert!(!mgr.get_by_id(id_b).await.unwrap().is_cancelled());
+
+        assert_eq!(mgr.remove(id_a).await.unwrap().gid, gid_a);
+        assert_eq!(mgr.len().await, 1);
+        assert_eq!(mgr.get_by_mid(chat_b, shared_mid).await.unwrap().id, id_b);
     }
 }

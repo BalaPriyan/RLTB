@@ -332,6 +332,7 @@ mod tests {
 
     fn mk(i: i32) -> TaskRecord {
         let mut t = TaskRecord::new(
+            i as u64,
             format!("g{i:04}"),
             i,
             100,

@@ -92,9 +92,11 @@ impl TaskStatus {
 /// Authoritative snapshot of a single active task.
 #[derive(Debug, Clone)]
 pub struct TaskRecord {
-    /// Short unique ID used in `/cancel <gid>` and callback buttons.
+    /// Unique internal monotonic task ID (map key in `TaskManager`).
+    pub id: u64,
+    /// Short unique ID used in `/cancel <gid>`, callback buttons, and download folders.
     pub gid: String,
-    /// Telegram command message ID used by reply `/cancel`.
+    /// Telegram command message ID used by reply `/cancel` and DB links.
     pub mid: i32,
     /// Telegram chat ID where the task originated.
     pub chat_id: i64,
@@ -131,6 +133,7 @@ impl TaskRecord {
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
+        id: u64,
         gid: String,
         mid: i32,
         chat_id: i64,
@@ -141,6 +144,7 @@ impl TaskRecord {
         cancelled: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            id,
             gid,
             mid,
             chat_id,
