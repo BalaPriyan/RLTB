@@ -12,7 +12,8 @@ use grammers_client::Client;
 use grammers_client::message::{InputMessage, Message as GrMessage};
 use grammers_client::update::CallbackQuery;
 use mltb_commands::format_duration;
-use mltb_core::{escape_html, ui};
+use mltb_core::{BotError, escape_html, ui};
+use mltb_downloader::http::{SsrfDnsResolver, ssrf_redirect_policy};
 use mltb_scheduler::{format_bytes, format_progress_bar};
 use mltb_security::{AccessPolicy, redact_error};
 use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
@@ -37,33 +38,44 @@ const SHELL_INLINE_LIMIT: usize = 3000;
 const IMDB_MAX_RESULTS: usize = 5;
 
 /// Shared HTTP client for short API calls (`/imdb`, `/speedtest`, `/rss`).
-pub fn create_http_client() -> reqwest::Client {
+///
+/// Enforces SSRF checks on DNS resolution and every redirect hop unless
+/// `ALLOW_PRIVATE_URLS=true`.
+pub fn create_http_client() -> Result<reqwest::Client, BotError> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let allow_private = mltb_security::allow_private_urls_from_env();
     reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
+        .dns_resolver(Arc::new(SsrfDnsResolver::new(allow_private)))
+        .redirect(ssrf_redirect_policy(10, allow_private))
         .user_agent("mltb-rust/0.18")
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|e| BotError::Config(format!("failed to build HTTP client: {e}")))
 }
 
-/// Dedicated high-throughput HTTP client for `rust-http` large-file downloads (10-30 GB+).
+/// Dedicated high-throughput HTTP client for `rust-http` large-file downloads (10-30 GB+)
+/// and MediaFire direct-link resolution.
 ///
 /// Intentionally omits a global request timeout (relying on `connect_timeout` + per-chunk
 /// `stall_timeout` inside `HttpDownloader`) so multi-hour downloads never abort at 15s.
-pub fn create_download_http_client() -> reqwest::Client {
+/// Enforces SSRF checks on DNS resolution and every redirect hop unless
+/// `ALLOW_PRIVATE_URLS=true`.
+pub fn create_download_http_client() -> Result<reqwest::Client, BotError> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    let allow_private = mltb_security::allow_private_urls_from_env();
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(60))
         .pool_max_idle_per_host(32)
         .pool_idle_timeout(Duration::from_secs(90))
-        .redirect(reqwest::redirect::Policy::limited(15))
+        .dns_resolver(Arc::new(SsrfDnsResolver::new(allow_private)))
+        .redirect(ssrf_redirect_policy(15, allow_private))
         .user_agent("mltb-rust-http/0.18")
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|e| BotError::Config(format!("failed to build download HTTP client: {e}")))
 }
 
 fn is_owner(access: &AccessPolicy, user_id: Option<i64>) -> bool {
@@ -814,7 +826,8 @@ mod tests {
 
     #[test]
     fn builds_http_client_without_panic() {
-        let _client = create_http_client();
+        let _client = create_http_client().unwrap();
+        let _dl_client = create_download_http_client().unwrap();
     }
 
     #[test]

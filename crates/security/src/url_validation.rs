@@ -38,6 +38,8 @@ fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
         // Cloud metadata alias (169.254.169.254 already covered by link-local)
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         || (o[0] == 198 && (18..=19).contains(&o[1]))
+        // Reserved for future use (240.0.0.0/4)
+        || o[0] >= 240
 }
 
 fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
@@ -45,9 +47,18 @@ fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
         return is_blocked_ipv4(mapped);
     }
     let segs = ip.segments();
+    // Deprecated IPv4-compatible IPv6 (::/96) covers ::, ::1, and ::a.b.c.d.
+    let is_ipv4_compat = segs[0..6] == [0; 6];
+    // NAT64 well-known prefix (64:ff9b::/96).
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
+    // 6to4 prefix (2002::/16).
+    let is_6to4 = segs[0] == 0x2002;
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        || is_ipv4_compat
+        || is_nat64
+        || is_6to4
         // Unique local address (fc00::/7)
         || (segs[0] & 0xfe00) == 0xfc00
         // Link-local unicast (fe80::/10)
@@ -173,7 +184,13 @@ mod tests {
         assert!(is_blocked_ip("192.168.1.10".parse().unwrap()));
         assert!(is_blocked_ip("169.254.169.254".parse().unwrap()));
         assert!(is_blocked_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("240.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("248.1.2.3".parse().unwrap()));
         assert!(is_blocked_ip("::1".parse().unwrap()));
+        assert!(is_blocked_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("::10.0.0.1".parse().unwrap()));
+        assert!(is_blocked_ip("64:ff9b::7f00:1".parse().unwrap()));
+        assert!(is_blocked_ip("2002:7f00:1::".parse().unwrap()));
         assert!(is_blocked_ip("fe80::1".parse().unwrap()));
         assert!(is_blocked_ip("fc00::1".parse().unwrap()));
         assert!(is_blocked_ip("::ffff:127.0.0.1".parse().unwrap()));

@@ -313,7 +313,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         Arc::clone(&secrets),
     ));
     let rdlp_client = create_rdlp_client()?;
-    let http = create_http_client();
+    let http = create_http_client()?;
     let initial_runtime = RuntimeSettings {
         status_update_interval: config.status_update_interval,
         status_limit: config.status_limit,
@@ -348,7 +348,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
     ));
     rss.load_from_db().await;
     let queues = QueueLimits::new(config.queue_all, config.queue_download, config.queue_upload);
-    let download_http = create_download_http_client();
+    let download_http = create_download_http_client()?;
     let leech = Arc::new(LeechManager::new(
         download_http,
         Arc::clone(&status_ui),
