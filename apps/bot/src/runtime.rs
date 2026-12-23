@@ -436,9 +436,19 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                             };
                             let refs: Vec<&str> = owned_parts.iter().map(String::as_str).collect();
                             let access = access_store.snapshot().await;
+                            let clicker = query.sender_id().bot_api_dialog_id();
+                            let chat_id = query.peer_id().bot_api_dialog_id().unwrap_or(0);
+                            if !access.is_authorized(clicker, chat_id) {
+                                let _ = query
+                                    .answer()
+                                    .alert(mltb_core::ui().get("common.unauthorized_command"))
+                                    .send()
+                                    .await;
+                                return;
+                            }
                             info!(
                                 data = %owned_parts.join(":"),
-                                user_id = ?query.sender_id().bot_api_dialog_id(),
+                                user_id = ?clicker,
                                 "handling callback query"
                             );
                             match refs.first().copied() {

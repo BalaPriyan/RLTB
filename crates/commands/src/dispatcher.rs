@@ -132,6 +132,7 @@ mod tests {
                 owner_id,
                 sudo_users: Default::default(),
                 authorized_chats: Default::default(),
+                allow_open_mode: owner_id == 0,
             },
             "mltb_test_bot".into(),
             cmd_suffix.into(),

@@ -17,6 +17,12 @@ pub fn validate(config: &Config) -> Result<(), BotError> {
     if config.bot_token.trim().is_empty() {
         return Err(BotError::Config("BOT_TOKEN must not be empty".into()));
     }
+    if config.access.owner_id <= 0 {
+        return Err(BotError::Config(
+            "OWNER_ID is required and must be a positive Telegram user ID (set OWNER_ID in .env)"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -26,14 +32,16 @@ mod tests {
     use mltb_core::constants::DEFAULT_SESSION_FILE;
     use mltb_security::AccessPolicy;
 
-    #[test]
-    fn rejects_non_positive_api_id() {
-        let cfg = Config {
-            telegram_api: 0,
+    fn base_config() -> Config {
+        Config {
+            telegram_api: 12345,
             telegram_hash: "hash".into(),
             bot_token: "token".into(),
             session_file: DEFAULT_SESSION_FILE.into(),
-            access: AccessPolicy::default(),
+            access: AccessPolicy {
+                owner_id: 99,
+                ..AccessPolicy::default()
+            },
             cmd_suffix: String::new(),
             status_update_interval: 3,
             status_limit: 4,
@@ -55,7 +63,27 @@ mod tests {
             incomplete_task_notifier: false,
             rss_delay: 600,
             rss_chat: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn rejects_non_positive_api_id() {
+        let mut cfg = base_config();
+        cfg.telegram_api = 0;
+        assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_or_non_positive_owner_id() {
+        let mut cfg = base_config();
+        cfg.access.owner_id = 0;
+        let err = validate(&cfg)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("OWNER_ID"), "unexpected error: {err}");
+
+        cfg.access.owner_id = -5;
         assert!(validate(&cfg).is_err());
     }
 }

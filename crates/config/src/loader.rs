@@ -114,6 +114,7 @@ impl Config {
                 owner_id: parse_env!("OWNER_ID", i64, 0, BotError::Config)?,
                 sudo_users: environment::sudo_users_from_env()?,
                 authorized_chats: environment::authorized_chats_from_env()?,
+                allow_open_mode: environment::bool_from_env("ALLOW_OPEN_MODE", false)?,
             },
             cmd_suffix: optional_env!("CMD_SUFFIX", ""),
             status_update_interval,

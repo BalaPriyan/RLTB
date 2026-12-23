@@ -241,6 +241,7 @@ fn merge_policy(baseline: &AccessPolicy, dynamic: &DynamicAccess) -> AccessPolic
         owner_id: baseline.owner_id,
         sudo_users,
         authorized_chats,
+        allow_open_mode: baseline.allow_open_mode,
     }
 }
 
@@ -338,15 +339,11 @@ async fn resolve_target_id(
         .map(|(id, _)| id)
 }
 
-fn can_sudo_action(policy: &AccessPolicy, user_id: Option<i64>) -> bool {
-    (policy.owner_id == 0 && policy.sudo_users.is_empty()) || policy.is_sudo(user_id)
-}
-
 /// Handle `/auth [id|thread_id]` (or reply / current chat) — sudo/owner only.
 pub async fn handle_auth(message: &GrMessage, args: &str, store: &AccessStore, cmd_suffix: &str) {
     let tpl = ui();
     let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
-    if !can_sudo_action(&store.snapshot().await, user_id) {
+    if !store.snapshot().await.can_admin(user_id) {
         let _ = message
             .reply(html_message(tpl.get("common.owner_only")))
             .await;
@@ -375,7 +372,7 @@ pub async fn handle_auth(message: &GrMessage, args: &str, store: &AccessStore, c
 pub async fn handle_unauth(message: &GrMessage, args: &str, store: &AccessStore, cmd_suffix: &str) {
     let tpl = ui();
     let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
-    if !can_sudo_action(&store.snapshot().await, user_id) {
+    if !store.snapshot().await.can_admin(user_id) {
         let _ = message
             .reply(html_message(tpl.get("common.owner_only")))
             .await;
@@ -474,6 +471,7 @@ mod tests {
             owner_id: 1,
             sudo_users: [2].into_iter().collect(),
             authorized_chats: [3].into_iter().collect(),
+            allow_open_mode: false,
         };
         let store = AccessStore::load(baseline.clone(), path.clone(), None);
         assert!(store.authorize(100).await.unwrap());
@@ -492,5 +490,19 @@ mod tests {
         assert_eq!(reloaded.rm_sudo(200).await.unwrap(), UnauthResult::Removed);
 
         let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[test]
+    fn merge_policy_preserves_open_mode_flag_without_opening_admin() {
+        let baseline = AccessPolicy {
+            owner_id: 10,
+            sudo_users: HashSet::new(),
+            authorized_chats: HashSet::new(),
+            allow_open_mode: true,
+        };
+        let merged = merge_policy(&baseline, &DynamicAccess::default());
+        assert!(merged.is_authorized(Some(999), 999));
+        assert!(!merged.can_admin(Some(999)));
+        assert!(merged.can_admin(Some(10)));
     }
 }

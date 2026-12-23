@@ -249,8 +249,7 @@ impl RssManager {
         let Some(uid) = message.sender_id().and_then(|id| id.bot_api_dialog_id()) else {
             return;
         };
-        let is_sudo =
-            (access.owner_id == 0 && access.sudo_users.is_empty()) || access.is_sudo(Some(uid));
+        let is_sudo = access.can_admin(Some(uid));
         let count = self.feeds.read().await.get(&uid).map_or(0, BTreeMap::len);
         let (delay, rss_chat) = self.settings.rss_config().await;
         let (text, markup) = Self::build_menu(uid, count, delay, rss_chat, is_sudo);
@@ -295,7 +294,7 @@ impl RssManager {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
         let clicker = query.sender_id().bot_api_dialog_id().unwrap_or(0);
-        if clicker != owner_uid {
+        if clicker == 0 || clicker != owner_uid {
             let _ = query
                 .answer()
                 .alert(mltb_core::ui().get("common.not_yours"))
@@ -304,8 +303,7 @@ impl RssManager {
             return;
         }
         let chat_id = query.peer_id().bot_api_dialog_id().unwrap_or(0);
-        let is_sudo =
-            (access.owner_id == 0 && access.sudo_users.is_empty()) || access.is_sudo(Some(clicker));
+        let is_sudo = access.can_admin(Some(clicker));
 
         match op {
             "cl" => {

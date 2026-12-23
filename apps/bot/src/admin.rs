@@ -82,10 +82,6 @@ fn is_owner(access: &AccessPolicy, user_id: Option<i64>) -> bool {
     access.is_owner(user_id)
 }
 
-fn allowed_admin(access: &AccessPolicy, user_id: Option<i64>) -> bool {
-    (access.owner_id == 0 && access.sudo_users.is_empty()) || access.is_sudo(user_id)
-}
-
 async fn dir_stats(path: &Path) -> (u64, u64) {
     let mut items = 0u64;
     let mut bytes = 0u64;
@@ -113,7 +109,7 @@ async fn dir_stats(path: &Path) -> (u64, u64) {
 pub async fn handle_clean(message: &GrMessage, status_ui: &StatusUi, access: &AccessPolicy) {
     let tpl = ui();
     let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
-    if !allowed_admin(access, user_id) {
+    if !access.can_admin(user_id) {
         let _ = message
             .reply(html_message(tpl.get("common.owner_only")))
             .await;
@@ -193,7 +189,7 @@ pub async fn handle_log(
 ) {
     let tpl = ui();
     let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
-    if !allowed_admin(access, user_id) {
+    if !access.can_admin(user_id) {
         let _ = message
             .reply(html_message(tpl.get("common.owner_only")))
             .await;
@@ -290,7 +286,7 @@ pub async fn handle_log_display_callback(
     let op = parts.get(1).copied().unwrap_or("");
     tracing::info!(op, user_id = ?user_id, "handling log display callback");
 
-    if !allowed_admin(access, user_id) {
+    if !access.can_admin(user_id) {
         let _ = query
             .answer()
             .alert(tpl.get("common.owner_only"))
@@ -498,7 +494,7 @@ pub async fn handle_shell(
 pub async fn handle_clearlocals(message: &GrMessage, ytdl: &YtdlManager, access: &AccessPolicy) {
     let tpl = ui();
     let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
-    if !allowed_admin(access, user_id) {
+    if !access.can_admin(user_id) {
         let _ = message
             .reply(html_message(tpl.get("common.owner_only")))
             .await;

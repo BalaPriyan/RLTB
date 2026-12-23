@@ -498,7 +498,7 @@ impl StatusUi {
             return;
         };
 
-        if !access.is_sudo(user_id) && task.user_id != user_id {
+        if !access.can_admin(user_id) && task.user_id != user_id {
             let _ = message
                 .reply(html_message(tpl.get("cancel.not_for_you")))
                 .await;
@@ -556,7 +556,7 @@ impl StatusUi {
             return;
         };
 
-        if !access.is_sudo(user_id) && task.user_id != user_id {
+        if !access.can_admin(user_id) && task.user_id != user_id {
             let _ = message
                 .reply(html_message(tpl.get("cancel.not_for_you")))
                 .await;
@@ -594,7 +594,7 @@ impl StatusUi {
                 .await;
             return;
         };
-        if !access.is_sudo(clicker) && task.user_id != clicker {
+        if !access.can_admin(clicker) && task.user_id != clicker {
             let _ = query
                 .answer()
                 .alert(tpl.get("common.not_yours"))
@@ -623,7 +623,7 @@ impl StatusUi {
             .sender_id()
             .and_then(|id| id.bot_api_dialog_id())
             .unwrap_or(0);
-        let is_admin = access.is_sudo(Some(user_id));
+        let is_admin = access.can_admin(Some(user_id));
         let markup = Self::build_cancel_all_markup(is_admin, user_id);
         if let Ok(reply) = message
             .reply(html_message(tpl.get("cancel.choose_tasks")).reply_markup(markup))
@@ -683,7 +683,7 @@ impl StatusUi {
         let tpl = ui();
         let prefix = parts.first().copied().unwrap_or("");
         let clicker = query.sender_id().bot_api_dialog_id();
-        let is_owner = access.is_sudo(clicker);
+        let is_owner = access.can_admin(clicker);
 
         if prefix == "cn" {
             let op = parts.get(1).copied().unwrap_or("");
@@ -751,7 +751,7 @@ impl StatusUi {
                 .get(3)
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
-            if !is_owner && uid != 0 && clicker != Some(uid) {
+            if !is_owner && (uid == 0 || clicker != Some(uid) || matches!(op, "bt" | "me")) {
                 let _ = query
                     .answer()
                     .alert(tpl.get("common.not_yours"))

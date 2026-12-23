@@ -523,9 +523,7 @@ impl YtdlManager {
             match map.get_mut(sid) {
                 None => Decision::Expired,
                 Some(session) => {
-                    if let (Some(owner), Some(c)) = (session.owner_user_id, clicker)
-                        && owner != c
-                    {
+                    if session.owner_user_id != clicker {
                         Decision::Forbidden
                     } else {
                         match op {

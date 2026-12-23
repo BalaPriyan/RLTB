@@ -205,8 +205,7 @@ pub async fn handle_restart_cmd(message: &GrMessage, access: &AccessStore) {
     let tpl = ui();
     let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
     let snap = access.snapshot().await;
-    let allowed = (snap.owner_id == 0 && snap.sudo_users.is_empty()) || snap.is_sudo(user_id);
-    if !allowed {
+    if !snap.can_admin(user_id) {
         let _ = message
             .reply(html_message(tpl.get("common.owner_only")))
             .await;
@@ -243,8 +242,7 @@ pub async fn handle_restart_callback(
     let op = parts.get(1).copied().unwrap_or("");
     let clicker = query.sender_id().bot_api_dialog_id();
     let snap = access.snapshot().await;
-    let allowed = (snap.owner_id == 0 && snap.sudo_users.is_empty()) || snap.is_sudo(clicker);
-    if !allowed {
+    if !snap.can_admin(clicker) {
         let _ = query
             .answer()
             .alert(tpl.get("common.owner_only"))

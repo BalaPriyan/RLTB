@@ -1016,7 +1016,7 @@ impl SettingsStore {
     /// Handle `/bsetting` (`/bs`) — owner/sudo only.
     pub async fn handle_bsetting_cmd(&self, message: &GrMessage, access: &AccessPolicy) {
         let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
-        if !can_sudo(access, user_id) {
+        if !access.can_admin(user_id) {
             let _ = message
                 .reply(html_message(mltb_core::ui().get("common.owner_only")))
                 .await;
@@ -1036,7 +1036,7 @@ impl SettingsStore {
         access: &AccessPolicy,
     ) {
         let clicker = query.sender_id().bot_api_dialog_id();
-        if !can_sudo(access, clicker) {
+        if !access.can_admin(clicker) {
             let _ = query
                 .answer()
                 .alert(mltb_core::ui().get("common.owner_only"))
@@ -1188,7 +1188,7 @@ impl SettingsStore {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(0);
         let clicker = query.sender_id().bot_api_dialog_id().unwrap_or(0);
-        if clicker != owner_uid {
+        if clicker == 0 || clicker != owner_uid {
             let _ = query
                 .answer()
                 .alert(mltb_core::ui().get("common.not_yours"))
@@ -1272,7 +1272,7 @@ impl SettingsStore {
     ) {
         let access = access_store.snapshot().await;
         let user_id = message.sender_id().and_then(|id| id.bot_api_dialog_id());
-        if !can_sudo(&access, user_id) {
+        if !access.can_admin(user_id) {
             let _ = message
                 .reply(html_message(mltb_core::ui().get("common.owner_only")))
                 .await;
@@ -1352,10 +1352,6 @@ impl SettingsStore {
             let _ = tokio::fs::remove_file(&tmp).await;
         }
     }
-}
-
-fn can_sudo(access: &AccessPolicy, user_id: Option<i64>) -> bool {
-    (access.owner_id == 0 && access.sudo_users.is_empty()) || access.is_sudo(user_id)
 }
 
 fn on_off(b: bool) -> &'static str {

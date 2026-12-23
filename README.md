@@ -111,6 +111,10 @@ Edit that file directly (or point `UI_TEMPLATE_FILE=/path/to/custom.json` at ano
 
 Copy `.env.example` to `.env` and fill in your credentials from <https://my.telegram.org> and `@BotFather`.
 
+- `OWNER_ID` is **required** (must be a positive numeric Telegram user ID).
+- Access fails closed by default: only `OWNER_ID`, `SUDO_USERS`, and `AUTHORIZED_CHATS` can run restricted commands and callbacks.
+- Set `ALLOW_OPEN_MODE=true` to explicitly allow everyone to run **non-admin** commands. Admin/sudo/owner actions (`AccessPolicy::can_admin` / `is_owner`) are **never** open.
+
 ## Running & Checks
 
 ```powershell
