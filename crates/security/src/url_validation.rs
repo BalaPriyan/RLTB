@@ -1,7 +1,7 @@
 //! SSRF protection helpers blocking loopback, private, link-local, and metadata endpoints
 //! for user-supplied HTTP/HTTPS, RSS, FTP, and SFTP URLs.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Return `true` when `ALLOW_PRIVATE_URLS` is explicitly enabled (`true`/`1`/`yes`/`on`).
 /// Defaults to `false` (fail-closed) for production safety.
@@ -100,6 +100,51 @@ pub fn extract_url_host_port(url: &str, default_port: u16) -> Result<(String, u1
     Ok((host_port.to_owned(), inferred_default))
 }
 
+/// Resolve `(host, port)` and return verified socket addresses, rejecting any private, loopback,
+/// link-local, or metadata IP unless `allow_private` is `true`.
+pub async fn resolve_public_host_port(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+) -> Result<Vec<SocketAddr>, String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("URL is missing host".to_owned());
+    }
+    if !allow_private {
+        // Reject bare localhost aliases immediately before DNS lookup.
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+            return Err(format!("SSRF guard blocked local host: {host}"));
+        }
+    }
+    // Check literal IP directly without DNS round-trip.
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !allow_private && is_blocked_ip(ip) {
+            return Err(format!("SSRF guard blocked private/local IP: {ip}"));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("DNS returned no addresses for {host}"));
+    }
+    if !allow_private {
+        for addr in &addrs {
+            if is_blocked_ip(addr.ip()) {
+                return Err(format!(
+                    "SSRF guard blocked private/local IP {} for host {host}",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(addrs)
+}
+
 /// Resolve `url`'s host via DNS and reject any private, loopback, link-local, or metadata IP
 /// unless `allow_private` is `true`.
 pub async fn ensure_public_url(
@@ -111,34 +156,7 @@ pub async fn ensure_public_url(
         return Ok(());
     }
     let (host, port) = extract_url_host_port(url, default_port)?;
-    // Reject bare localhost aliases immediately before DNS lookup.
-    let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
-        return Err(format!("SSRF guard blocked local host: {host}"));
-    }
-    // Check literal IP directly without DNS round-trip.
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_blocked_ip(ip) {
-            return Err(format!("SSRF guard blocked private/local IP: {ip}"));
-        }
-        return Ok(());
-    }
-    let addrs = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|e| format!("DNS resolution failed for {host}: {e}"))?;
-    let mut saw_any = false;
-    for addr in addrs {
-        saw_any = true;
-        if is_blocked_ip(addr.ip()) {
-            return Err(format!(
-                "SSRF guard blocked private/local IP {} for host {host}",
-                addr.ip()
-            ));
-        }
-    }
-    if !saw_any {
-        return Err(format!("DNS returned no addresses for {host}"));
-    }
+    let _ = resolve_public_host_port(&host, port, false).await?;
     Ok(())
 }
 
@@ -204,6 +222,28 @@ mod tests {
             ensure_public_url("http://127.0.0.1:8080/x", 80, true)
                 .await
                 .is_ok()
+        );
+        assert_eq!(
+            resolve_public_host_port("93.184.216.34", 21, false)
+                .await
+                .unwrap(),
+            vec!["93.184.216.34:21".parse::<SocketAddr>().unwrap()]
+        );
+        assert!(
+            resolve_public_host_port("127.0.0.1", 21, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_public_host_port("localhost", 22, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            resolve_public_host_port("127.0.0.1", 21, true)
+                .await
+                .unwrap(),
+            vec!["127.0.0.1:21".parse::<SocketAddr>().unwrap()]
         );
     }
 }

@@ -2,7 +2,7 @@
 
 use mltb_core::BotError;
 
-use crate::ftp::url::{parse_host_port, percent_decode};
+use crate::ftp::url::{parse_host_port, percent_decode, split_authority_and_path};
 use crate::http::sanitize_filename;
 
 /// Parsed `sftp://[user[:pass]@]host[:port]/path/to/file` target.
@@ -30,9 +30,7 @@ pub fn parse_sftp_url(raw: &str) -> Result<SftpTarget, BotError> {
     let rest = trimmed
         .strip_prefix("sftp://")
         .ok_or_else(|| BotError::Download("URL must start with sftp://".into()))?;
-    let (authority, path_raw) = rest
-        .split_once('/')
-        .ok_or_else(|| BotError::Download("SFTP URL is missing a remote file path".into()))?;
+    let (authority, path_raw) = split_authority_and_path(rest, "SFTP")?;
     let remote_path = format!("/{}", path_raw.split(['?', '#']).next().unwrap_or(path_raw));
     if remote_path.len() <= 1 || remote_path.ends_with('/') {
         return Err(BotError::Download(
@@ -83,5 +81,18 @@ mod tests {
         assert_eq!(t.remote_path, "/var/data/archive.tar.gz");
         assert_eq!(t.file_name, "archive.tar.gz");
         assert!(!t.redacted_label().contains("p:ss"));
+    }
+
+    #[test]
+    fn rejects_query_or_fragment_authority_bypass() {
+        for url in [
+            "sftp://public.com?@127.0.0.1/file",
+            "sftp://public.com#@127.0.0.1/file",
+        ] {
+            assert!(
+                parse_sftp_url(url).is_err(),
+                "expected authority bypass URL to be rejected: {url}"
+            );
+        }
     }
 }

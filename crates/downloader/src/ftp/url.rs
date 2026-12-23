@@ -38,9 +38,7 @@ pub fn parse_ftp_url(raw: &str) -> Result<FtpTarget, BotError> {
         ));
     };
 
-    let (authority, path_raw) = rest
-        .split_once('/')
-        .ok_or_else(|| BotError::Download("FTP URL is missing a remote file path".into()))?;
+    let (authority, path_raw) = split_authority_and_path(rest, "FTP")?;
     let remote_path = format!("/{}", path_raw.split(['?', '#']).next().unwrap_or(path_raw));
     if remote_path.len() <= 1 || remote_path.ends_with('/') {
         return Err(BotError::Download(
@@ -74,6 +72,24 @@ pub fn parse_ftp_url(raw: &str) -> Result<FtpTarget, BotError> {
         remote_path: percent_decode(&remote_path),
         file_name,
     })
+}
+
+pub(crate) fn split_authority_and_path<'a>(
+    rest: &'a str,
+    proto: &str,
+) -> Result<(&'a str, &'a str), BotError> {
+    let slash_idx = rest
+        .find('/')
+        .ok_or_else(|| BotError::Download(format!("{proto} URL is missing a remote file path")))?;
+    if let Some(delim_idx) = rest.find(['?', '#'])
+        && delim_idx < slash_idx
+    {
+        return Err(BotError::Download(format!(
+            "{proto} URL authority must not contain '?' or '#'"
+        )));
+    }
+    let (authority, path_with_slash) = rest.split_at(slash_idx);
+    Ok((authority, &path_with_slash[1..]))
 }
 
 pub(crate) fn parse_host_port(
@@ -157,5 +173,20 @@ mod tests {
         assert!(anon.secure);
         assert_eq!(anon.username, "anonymous");
         assert_eq!(anon.file_name, "iso.img");
+    }
+
+    #[test]
+    fn rejects_query_or_fragment_authority_bypass() {
+        for url in [
+            "ftp://public.com?@127.0.0.1/file",
+            "ftp://public.com#@127.0.0.1/file",
+            "ftps://public.com?@127.0.0.1/file",
+            "ftps://public.com#@127.0.0.1/file",
+        ] {
+            assert!(
+                parse_ftp_url(url).is_err(),
+                "expected authority bypass URL to be rejected: {url}"
+            );
+        }
     }
 }

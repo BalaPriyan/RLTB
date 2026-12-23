@@ -120,8 +120,8 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let target = parse_sftp_url(url)?;
-    mltb_security::ensure_public_url(
-        url,
+    let addrs = mltb_security::resolve_public_host_port(
+        &target.host,
         target.port,
         mltb_security::allow_private_urls_from_env(),
     )
@@ -150,14 +150,28 @@ where
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let sh = SshClientHandler {
-        host: target.host.clone(),
-        port: target.port,
-        known_hosts,
+    let mut session = None;
+    let mut last_err = None;
+    for &addr in &addrs {
+        let sh = SshClientHandler {
+            host: target.host.clone(),
+            port: target.port,
+            known_hosts: known_hosts.clone(),
+        };
+        match client::connect(Arc::clone(&config), addr, sh).await {
+            Ok(s) => {
+                session = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let Some(mut session) = session else {
+        return Err(BotError::Download(match last_err {
+            Some(e) => format!("SFTP SSH connect failed: {e}"),
+            None => "SFTP SSH connect failed: no resolved addresses".to_owned(),
+        }));
     };
-    let mut session = client::connect(config, (target.host.as_str(), target.port), sh)
-        .await
-        .map_err(|e| BotError::Download(format!("SFTP SSH connect failed: {e}")))?;
 
     let auth_res = session
         .authenticate_password(&target.username, &target.password)
@@ -288,5 +302,24 @@ mod tests {
             22,
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest"
         ));
+    }
+
+    #[tokio::test]
+    async fn download_sftp_rejects_authority_bypass_urls() {
+        let dir = std::env::temp_dir().join("mltb-sftp-ssrf-test");
+        for url in [
+            "sftp://public.com?@127.0.0.1/file",
+            "sftp://public.com#@127.0.0.1/file",
+        ] {
+            let res = download_sftp(
+                url,
+                &dir,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                |_| async {},
+            )
+            .await;
+            assert!(res.is_err(), "expected rejection for {url}");
+        }
     }
 }

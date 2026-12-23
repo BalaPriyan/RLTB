@@ -52,8 +52,8 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let target = parse_ftp_url(url)?;
-    mltb_security::ensure_public_url(
-        url,
+    let addrs = mltb_security::resolve_public_host_port(
+        &target.host,
         target.port,
         mltb_security::allow_private_urls_from_env(),
     )
@@ -71,14 +71,11 @@ where
         .map_or_else(|| target.file_name.clone(), sanitize_filename);
     let dest = out_dir.join(&file_name);
     let started = Instant::now();
-    let addr = format!("{}:{}", target.host, target.port);
 
     info!(target = %target.redacted_label(), "starting FTP/FTPS download");
 
     let size = if target.secure {
-        let plain = AsyncRustlsFtpStream::connect(&addr)
-            .await
-            .map_err(|e| BotError::Download(format!("FTPS connect failed: {e}")))?;
+        let plain = connect_ftps_addrs(&addrs).await?;
         let tls_cfg = build_rustls_config()?;
         let connector = AsyncRustlsConnector::from(suppaftp::tokio_rustls::TlsConnector::from(
             Arc::new(tls_cfg),
@@ -89,9 +86,7 @@ where
             .map_err(|e| BotError::Download(format!("FTPS TLS upgrade failed: {e}")))?;
         run_transfer(&mut ftp, &target, &dest, started, cancelled, on_progress).await?
     } else {
-        let mut ftp = AsyncFtpStream::connect(&addr)
-            .await
-            .map_err(|e| BotError::Download(format!("FTP connect failed: {e}")))?;
+        let mut ftp = connect_ftp_addrs(&addrs).await?;
         run_transfer(&mut ftp, &target, &dest, started, cancelled, on_progress).await?
     };
 
@@ -101,6 +96,36 @@ where
         size,
         elapsed: started.elapsed(),
     })
+}
+
+async fn connect_ftp_addrs(addrs: &[std::net::SocketAddr]) -> Result<AsyncFtpStream, BotError> {
+    let mut last_err = None;
+    for &addr in addrs {
+        match AsyncFtpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(BotError::Download(match last_err {
+        Some(e) => format!("FTP connect failed: {e}"),
+        None => "FTP connect failed: no resolved addresses".to_owned(),
+    }))
+}
+
+async fn connect_ftps_addrs(
+    addrs: &[std::net::SocketAddr],
+) -> Result<AsyncRustlsFtpStream, BotError> {
+    let mut last_err = None;
+    for &addr in addrs {
+        match AsyncRustlsFtpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(BotError::Download(match last_err {
+        Some(e) => format!("FTPS connect failed: {e}"),
+        None => "FTPS connect failed: no resolved addresses".to_owned(),
+    }))
 }
 
 async fn run_transfer<T, F, Fut>(
@@ -116,6 +141,9 @@ where
     F: Fn(FtpProgress) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    // Force PASV data connections to reuse the control socket's validated peer IP.
+    ftp.set_passive_nat_workaround(true);
+
     ftp.login(&target.username, &target.password)
         .await
         .map_err(|_| {
@@ -203,4 +231,131 @@ fn build_rustls_config() -> Result<rustls::ClientConfig, BotError> {
         .map_err(|e| BotError::Download(format!("FTPS TLS config error: {e}")))?
         .with_root_certificates(root_store)
         .with_no_client_auth())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn download_ftp_rejects_authority_bypass_urls() {
+        let dir = std::env::temp_dir().join("mltb-ftp-ssrf-test");
+        for url in [
+            "ftp://public.com?@127.0.0.1/file",
+            "ftp://public.com#@127.0.0.1/file",
+            "ftps://public.com?@127.0.0.1/file",
+            "ftps://public.com#@127.0.0.1/file",
+        ] {
+            let res = download_ftp(
+                url,
+                &dir,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                |_| async {},
+            )
+            .await;
+            assert!(res.is_err(), "expected rejection for {url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn run_transfer_overrides_server_supplied_pasv_ip() {
+        let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ctrl_addr = ctrl_listener.local_addr().unwrap();
+        let data_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let data_port = data_listener.local_addr().unwrap().port();
+        let payload = b"hello-from-control-ip";
+
+        let server = tokio::spawn(async move {
+            let mut data_listener = Some(data_listener);
+            let (ctrl_sock, _) = ctrl_listener.accept().await.unwrap();
+            let (read_half, mut write_half) = ctrl_sock.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+
+            write_half
+                .write_all(b"220 mock FTP ready\r\n")
+                .await
+                .unwrap();
+            let mut data_task = None;
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                let cmd = line.trim();
+                if cmd.starts_with("USER ") {
+                    write_half
+                        .write_all(b"331 password required\r\n")
+                        .await
+                        .unwrap();
+                } else if cmd.starts_with("PASS ") {
+                    write_half.write_all(b"230 login ok\r\n").await.unwrap();
+                } else if cmd.starts_with("TYPE ") {
+                    write_half.write_all(b"200 type ok\r\n").await.unwrap();
+                } else if cmd.starts_with("SIZE ") {
+                    let msg = format!("213 {}\r\n", payload.len());
+                    write_half.write_all(msg.as_bytes()).await.unwrap();
+                } else if cmd == "PASV" {
+                    let p1 = data_port / 256;
+                    let p2 = data_port % 256;
+                    // Advertise a decoy non-loopback IP (TEST-NET-1 192.0.2.1).
+                    let resp = format!("227 Entering Passive Mode (192,0,2,1,{p1},{p2})\r\n");
+                    write_half.write_all(resp.as_bytes()).await.unwrap();
+                    let listener = data_listener.take().unwrap();
+                    data_task = Some(tokio::spawn(async move {
+                        let (mut data_sock, _) = listener.accept().await.unwrap();
+                        data_sock.write_all(payload).await.unwrap();
+                        data_sock.shutdown().await.unwrap();
+                    }));
+                } else if cmd.starts_with("RETR ") {
+                    write_half.write_all(b"150 opening data\r\n").await.unwrap();
+                    if let Some(t) = data_task.take() {
+                        t.await.unwrap();
+                    }
+                    write_half
+                        .write_all(b"226 transfer complete\r\n")
+                        .await
+                        .unwrap();
+                } else if cmd == "QUIT" {
+                    write_half.write_all(b"221 bye\r\n").await.unwrap();
+                    break;
+                } else {
+                    write_half.write_all(b"502 unsupported\r\n").await.unwrap();
+                }
+            }
+        });
+
+        let dest = std::env::temp_dir().join(format!("mltb-pasv-test-{}.bin", std::process::id()));
+        let target = FtpTarget {
+            secure: false,
+            host: "127.0.0.1".to_owned(),
+            port: ctrl_addr.port(),
+            username: "anonymous".to_owned(),
+            password: "anonymous@".to_owned(),
+            remote_path: "/test.bin".to_owned(),
+            file_name: "test.bin".to_owned(),
+        };
+        let mut ftp = AsyncFtpStream::connect(ctrl_addr).await.unwrap();
+        let written = run_transfer(
+            &mut ftp,
+            &target,
+            &dest,
+            Instant::now(),
+            Arc::new(AtomicBool::new(false)),
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        let got = tokio::fs::read(&dest).await.unwrap();
+        let _ = tokio::fs::remove_file(&dest).await;
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(got, payload);
+    }
 }
