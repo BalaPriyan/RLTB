@@ -19,9 +19,132 @@ use tracing::{info, warn};
 use crate::ftp::url::percent_decode;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Default timeout waiting for magnet metadata resolution (`120s`).
+pub const DEFAULT_METADATA_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default timeout waiting for download progress before aborting a stalled torrent (`300s`).
+pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Maximum size for `.torrent` files fetched from HTTP(S) URLs (20 MiB).
 pub const MAX_TORRENT_BYTES: usize = 20 * 1024 * 1024;
+
+/// Configurable timeouts for BitTorrent metadata resolution and stall detection.
+///
+/// Setting a duration to `Duration::ZERO` disables that timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TorrentTimeouts {
+    pub metadata: Duration,
+    pub stall: Duration,
+}
+
+impl Default for TorrentTimeouts {
+    fn default() -> Self {
+        Self {
+            metadata: DEFAULT_METADATA_TIMEOUT,
+            stall: DEFAULT_STALL_TIMEOUT,
+        }
+    }
+}
+
+impl TorrentTimeouts {
+    /// Load `TORRENT_METADATA_TIMEOUT` and `TORRENT_STALL_TIMEOUT` (seconds) from env.
+    /// Defaults to `120s` metadata / `300s` stall when unset or invalid; `0` disables.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self {
+            metadata: parse_timeout_env("TORRENT_METADATA_TIMEOUT", DEFAULT_METADATA_TIMEOUT),
+            stall: parse_timeout_env("TORRENT_STALL_TIMEOUT", DEFAULT_STALL_TIMEOUT),
+        }
+    }
+}
+
+fn parse_timeout_env(key: &str, default: Duration) -> Duration {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(default, Duration::from_secs)
+}
+
+#[derive(Debug, Clone)]
+struct StallTracker {
+    timeout: Duration,
+    last_bytes: u64,
+    last_progress_at: Instant,
+}
+
+impl StallTracker {
+    fn new(timeout: Duration, now: Instant) -> Self {
+        Self {
+            timeout,
+            last_bytes: 0,
+            last_progress_at: now,
+        }
+    }
+
+    /// Record latest `progress_bytes`; returns `true` when stalled past `timeout`.
+    fn check(&mut self, progress_bytes: u64, now: Instant) -> bool {
+        if self.timeout.is_zero() {
+            return false;
+        }
+        if progress_bytes > self.last_bytes {
+            self.last_bytes = progress_bytes;
+            self.last_progress_at = now;
+            return false;
+        }
+        now.saturating_duration_since(self.last_progress_at) >= self.timeout
+    }
+}
+
+async fn wait_cancelled(cancelled: Arc<AtomicBool>) {
+    let mut tick = tokio::time::interval(CANCEL_POLL_INTERVAL);
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        tick.tick().await;
+    }
+}
+
+async fn race_add_torrent<F, T>(
+    add_fut: F,
+    cancelled: Arc<AtomicBool>,
+    metadata_timeout: Duration,
+) -> Result<T, BotError>
+where
+    F: Future<Output = Result<T, BotError>>,
+{
+    let timeout_fut = async {
+        if metadata_timeout.is_zero() {
+            std::future::pending::<()>().await;
+        } else {
+            tokio::time::sleep(metadata_timeout).await;
+        }
+    };
+    tokio::select! {
+        res = add_fut => res,
+        () = wait_cancelled(cancelled) => Err(BotError::Download("Stopped by User!".into())),
+        () = timeout_fut => Err(BotError::Download(format!(
+            "torrent metadata resolution timed out after {}s",
+            metadata_timeout.as_secs()
+        ))),
+    }
+}
+
+fn unwrap_added_torrent(
+    resp: AddTorrentResponse,
+) -> Result<(usize, Arc<librqbit::ManagedTorrent>), BotError> {
+    match resp {
+        AddTorrentResponse::Added(id, h) => Ok((id, h)),
+        AddTorrentResponse::AlreadyManaged(_, _) => Err(BotError::Download(
+            "This torrent is already being downloaded by another task.".into(),
+        )),
+        AddTorrentResponse::ListOnly(_) => Err(BotError::Download(
+            "torrent opened in list-only mode".into(),
+        )),
+    }
+}
 
 /// Input source for a BitTorrent download.
 pub enum TorrentSource {
@@ -147,17 +270,29 @@ pub async fn filter_magnet_trackers(magnet: &str, allow_private: bool) -> Result
 pub struct TorrentEngine {
     session_dir: PathBuf,
     http_client: reqwest::Client,
+    timeouts: TorrentTimeouts,
     session: Arc<OnceCell<Arc<Session>>>,
 }
 
 impl TorrentEngine {
-    /// Create a shared torrent engine storing DHT/session state under `session_dir`
-    /// and fetching HTTP(S) `.torrent` URLs via `http_client`.
+    /// Create a shared torrent engine storing DHT/session state under `session_dir`,
+    /// fetching HTTP(S) `.torrent` URLs via `http_client`, and loading timeouts from env.
     #[must_use]
     pub fn new(session_dir: PathBuf, http_client: reqwest::Client) -> Self {
+        Self::with_timeouts(session_dir, http_client, TorrentTimeouts::from_env())
+    }
+
+    /// Create a shared torrent engine with explicit metadata and stall timeouts.
+    #[must_use]
+    pub fn with_timeouts(
+        session_dir: PathBuf,
+        http_client: reqwest::Client,
+        timeouts: TorrentTimeouts,
+    ) -> Self {
         Self {
             session_dir,
             http_client,
+            timeouts,
             session: Arc::new(OnceCell::new()),
         }
     }
@@ -230,24 +365,25 @@ impl TorrentEngine {
             ..AddTorrentOptions::default()
         };
 
-        let (tid, handle) = match session
-            .add_torrent(add, Some(opts))
-            .await
-            .map_err(|e| BotError::Download(format!("failed to add torrent: {e}")))?
-        {
-            AddTorrentResponse::Added(id, h) | AddTorrentResponse::AlreadyManaged(id, h) => (id, h),
-            AddTorrentResponse::ListOnly(_) => {
-                return Err(BotError::Download(
-                    "torrent opened in list-only mode".into(),
-                ));
-            }
-        };
+        let add_resp = race_add_torrent(
+            async {
+                session
+                    .add_torrent(add, Some(opts))
+                    .await
+                    .map_err(|e| BotError::Download(format!("failed to add torrent: {e}")))
+            },
+            Arc::clone(&cancelled),
+            self.timeouts.metadata,
+        )
+        .await?;
+        let (tid, handle) = unwrap_added_torrent(add_resp)?;
 
         let torrent_name = handle.name().unwrap_or_else(|| "torrent".to_owned());
         info!(tid, name = %torrent_name, "starting librqbit torrent download (shared session)");
 
         let mut wait_fut = std::pin::pin!(handle.wait_until_completed());
         let mut tick = tokio::time::interval(POLL_INTERVAL);
+        let mut stall = StallTracker::new(self.timeouts.stall, Instant::now());
 
         loop {
             tokio::select! {
@@ -267,6 +403,13 @@ impl TorrentEngine {
                     if let Some(err) = stats.error {
                         let _ = session.delete(TorrentIdOrHash::Id(tid), true).await;
                         return Err(BotError::Download(format!("torrent error: {err}")));
+                    }
+                    if stall.check(stats.progress_bytes, Instant::now()) {
+                        let _ = session.delete(TorrentIdOrHash::Id(tid), true).await;
+                        return Err(BotError::Download(format!(
+                            "torrent stalled: no download progress for {}s",
+                            self.timeouts.stall.as_secs()
+                        )));
                     }
                     let total = (stats.total_bytes > 0).then_some(stats.total_bytes);
                     let speed_bps = stats
@@ -517,5 +660,125 @@ mod tests {
             !sess_dir.exists(),
             "DHT session must not start on blocked URL"
         );
+    }
+
+    fn minimal_torrent_bytes() -> Vec<u8> {
+        // Bencoded single-file torrent: d4:infod6:lengthi10e4:name8:test.bin12:piece lengthi16384e6:pieces20:<20 bytes>ee
+        let mut out =
+            b"d4:infod6:lengthi10e4:name8:test.bin12:piece lengthi16384e6:pieces20:".to_vec();
+        out.extend_from_slice(&[0xAB; 20]);
+        out.extend_from_slice(b"ee");
+        out
+    }
+
+    #[tokio::test]
+    async fn duplicate_torrent_is_rejected_without_deleting_first() {
+        let base = std::env::temp_dir().join(format!(
+            "mltb_rqbit_dup_{}_{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let sess_dir = base.join("sess");
+        let dir1 = base.join("t1");
+        let dir2 = base.join("t2");
+        tokio::fs::create_dir_all(&sess_dir).await.unwrap();
+        tokio::fs::create_dir_all(&dir1).await.unwrap();
+        tokio::fs::create_dir_all(&dir2).await.unwrap();
+
+        let sopts = librqbit::SessionOptions {
+            dht: None,
+            disable_trackers: true,
+            disable_local_service_discovery: true,
+            ..librqbit::SessionOptions::default()
+        };
+        let session = Session::new_with_opts(sess_dir, sopts).await.unwrap();
+        let bytes = minimal_torrent_bytes();
+
+        let r1 = session
+            .add_torrent(
+                AddTorrent::from_bytes(bytes.clone()),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    overwrite: true,
+                    output_folder: Some(dir1.to_string_lossy().into_owned()),
+                    ..AddTorrentOptions::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let tid1 = unwrap_added_torrent(r1).ok().map(|(id, _)| id);
+        let tid1 = tid1.unwrap();
+
+        // Second task submits the same torrent: must be rejected cleanly and leave task 1 intact.
+        let r2 = session
+            .add_torrent(
+                AddTorrent::from_bytes(bytes),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    overwrite: true,
+                    output_folder: Some(dir2.to_string_lossy().into_owned()),
+                    ..AddTorrentOptions::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let dup_err = unwrap_added_torrent(r2).err().map(|e| e.to_string());
+        let dup_err = dup_err.unwrap_or_default();
+        assert!(
+            dup_err.contains("already being downloaded"),
+            "unexpected error: {dup_err}"
+        );
+        assert!(
+            session.get(TorrentIdOrHash::Id(tid1)).is_some(),
+            "first task's torrent must remain intact"
+        );
+
+        let _ = session.delete(TorrentIdOrHash::Id(tid1), true).await;
+        let _ = tokio::fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn race_add_torrent_supports_cancel_and_metadata_timeout() {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let setter = Arc::clone(&cancel_flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            setter.store(true, Ordering::Relaxed);
+        });
+        let err = race_add_torrent(
+            std::future::pending::<Result<(), BotError>>(),
+            cancel_flag,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "download error: Stopped by User!");
+
+        let timeout_err = race_add_torrent(
+            std::future::pending::<Result<(), BotError>>(),
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            timeout_err.contains("metadata resolution timed out"),
+            "unexpected error: {timeout_err}"
+        );
+    }
+
+    #[test]
+    fn stall_tracker_resets_on_progress_and_respects_zero() {
+        let t0 = Instant::now();
+        let mut tracker = StallTracker::new(Duration::from_secs(10), t0);
+        assert!(!tracker.check(0, t0 + Duration::from_secs(5)));
+        assert!(!tracker.check(1024, t0 + Duration::from_secs(9)));
+        assert!(!tracker.check(1024, t0 + Duration::from_secs(18)));
+        assert!(tracker.check(1024, t0 + Duration::from_secs(19)));
+
+        let mut disabled = StallTracker::new(Duration::ZERO, t0);
+        assert!(!disabled.check(0, t0 + Duration::from_secs(3600)));
     }
 }
