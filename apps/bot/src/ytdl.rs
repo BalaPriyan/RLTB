@@ -1175,7 +1175,15 @@ impl YtdlManager {
                     thumbnail_path: effective_settings.thumbnail_path.clone(),
                 });
             }
-            for chunk in album_items.chunks(MAX_ALBUM_ITEMS) {
+            for (chunk_idx, chunk) in album_items.chunks(MAX_ALBUM_ITEMS).enumerate() {
+                if total_parts > 1 {
+                    let cur_part = ((chunk_idx + 1) * MAX_ALBUM_ITEMS).min(total_parts);
+                    self.status_ui
+                        .tasks
+                        .set_parts(task_id, cur_part, total_parts)
+                        .await;
+                    self.status_ui.update_status(chat_id, true).await;
+                }
                 let up_tasks = Arc::clone(&self.status_ui.tasks);
                 let up_status_ui = Arc::clone(&self.status_ui);
                 let up_cancelled = Arc::clone(&cancelled);
@@ -1240,6 +1248,13 @@ impl YtdlManager {
             }
         } else {
             for (idx, part_path) in parts.iter().enumerate() {
+                if total_parts > 1 {
+                    self.status_ui
+                        .tasks
+                        .set_parts(task_id, idx + 1, total_parts)
+                        .await;
+                    self.status_ui.update_status(chat_id, true).await;
+                }
                 let part_base = part_path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())

@@ -53,6 +53,7 @@ pub struct Bootstrapped {
     pub http: reqwest::Client,
     pub log_file: String,
     pub enable_shell: bool,
+    pub web_port: u16,
     pub secrets: Arc<[String]>,
 }
 
@@ -398,6 +399,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         http,
         log_file: config.log_file,
         enable_shell: config.enable_shell,
+        web_port: config.base_url_port,
         secrets,
     })
 }
@@ -477,6 +479,7 @@ mod tests {
             rss_delay: 600,
             rss_chat: 0,
             enable_shell: false,
+            base_url_port: 8080,
         }
     }
 

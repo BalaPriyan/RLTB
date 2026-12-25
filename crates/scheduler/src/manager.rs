@@ -87,7 +87,17 @@ impl TaskManager {
                 task.processed_bytes = 0;
                 task.speed_bps = 0.0;
                 task.eta_secs = None;
+                task.parts_current = 0;
+                task.parts_total = 0;
             }
+        }
+    }
+
+    /// Update current/total part counts shown in `/status` for multi-part uploads.
+    pub async fn set_parts(&self, id: u64, current: usize, total: usize) {
+        if let Some(task) = self.tasks.write().await.get_mut(&id) {
+            task.parts_current = current;
+            task.parts_total = total;
         }
     }
 

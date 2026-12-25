@@ -205,6 +205,16 @@ pub fn render_status_page(
             ));
             if !matches!(task.status, TaskStatus::Seed | TaskStatus::QueueUp) {
                 let bar = format_progress_bar(pct);
+                let parts_line = if task.parts_total > 1 {
+                    let cur_s = task.parts_current.to_string();
+                    let tot_s = task.parts_total.to_string();
+                    tpl.render(
+                        "status.item_parts",
+                        &[("current", &cur_s), ("total", &tot_s)],
+                    )
+                } else {
+                    String::new()
+                };
                 text.push_str(&tpl.render(
                     "status.item_transfer",
                     &[
@@ -212,6 +222,7 @@ pub fn render_status_page(
                         ("pct", &pct_str),
                         ("processed", &processed),
                         ("total", &total),
+                        ("parts_line", &parts_line),
                         ("speed", &speed),
                         ("eta", &eta),
                     ],
@@ -394,6 +405,30 @@ mod tests {
         assert!(page1.text.contains("<b>Engine:</b> rdlp"));
         assert!(!page1.text.contains("<b>DL:</b>"));
         assert!(!page1.text.contains("<b>UL:</b>"));
+    }
+
+    #[test]
+    fn renders_parts_line_only_for_multi_part_tasks() {
+        let footer = StatusFooter {
+            cpu: "10%",
+            free: "10.00GB",
+            ram: "20%",
+        };
+        let mut single = mk(1);
+        single.parts_current = 1;
+        single.parts_total = 1;
+        let single_page = render_status_page(&[single], 1, 1, "All", 4, 10, footer).unwrap();
+        assert!(!single_page.text.contains("<b>Parts:</b>"));
+
+        let mut multi = mk(2);
+        multi.parts_current = 2;
+        multi.parts_total = 4;
+        let multi_page = render_status_page(&[multi], 1, 1, "All", 4, 10, footer).unwrap();
+        assert!(
+            multi_page
+                .text
+                .contains("<b>Processed:</b> 50.00B / 100.00B\n<b>Parts:</b> 2/4\n<b>Speed:</b>")
+        );
     }
 
     #[test]

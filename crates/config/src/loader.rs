@@ -25,6 +25,9 @@ pub const DEFAULT_RSS_DELAY: u64 = 600;
 /// Default log file path served by `/log`.
 pub const DEFAULT_LOG_FILE: &str = "log.txt";
 
+/// Default HTTP health-check server port (`BASE_URL_PORT` / `PORT`, `0` disables).
+pub const DEFAULT_BASE_URL_PORT: u16 = 8080;
+
 /// Maximum single-file upload size for Telegram MTProto bot uploads.
 ///
 /// `grammers-client 0.12.0` uses `MAX_CHUNK_SIZE = 512 KiB` and enforces no client-side cap;
@@ -131,6 +134,8 @@ pub struct Config {
     pub rss_chat: i64,
     /// Explicit opt-in enabling the owner-only `/shell` command (`ENABLE_SHELL`, default `false`).
     pub enable_shell: bool,
+    /// HTTP health-check server port (`BASE_URL_PORT`, falling back to `PORT`, default `8080`; `0` disables).
+    pub base_url_port: u16,
 }
 
 impl Config {
@@ -165,6 +170,20 @@ impl Config {
                     "invalid size for LEECH_SPLIT_SIZE: '{leech_split_raw}'"
                 ))
             })?
+        };
+
+        let base_url_port = if std::env::var("BASE_URL_PORT")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+        {
+            parse_env!(
+                "BASE_URL_PORT",
+                u16,
+                DEFAULT_BASE_URL_PORT,
+                BotError::Config
+            )?
+        } else {
+            parse_env!("PORT", u16, DEFAULT_BASE_URL_PORT, BotError::Config)?
         };
 
         let config = Self {
@@ -207,6 +226,7 @@ impl Config {
                 .clamp(60, 86_400),
             rss_chat: parse_env!("RSS_CHAT", i64, 0, BotError::Config)?,
             enable_shell: environment::bool_from_env("ENABLE_SHELL", false)?,
+            base_url_port,
         };
         validation::validate(&config)?;
         Ok(config)

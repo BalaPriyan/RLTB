@@ -13,6 +13,7 @@ mod shutdown;
 mod speedtest;
 mod status_ui;
 mod transfer_opts;
+mod web;
 mod ytdl;
 
 use tracing::error;

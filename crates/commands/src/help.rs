@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use mltb_core::constants::{APP_NAME, CODE_OWNER_URL, REFERENCE_REPO_URL};
+use mltb_core::constants::{APP_NAME, MAIN_CHANNEL_URL, OWNER_PROFILE_URL};
 use mltb_core::{BotError, IncomingMessage, InlineUrlButton, ReplyTarget, escape_html, ui};
 use mltb_macros::{
     elapsed_ms_text, format_duration_compact, inline_url_keyboard, reply_text, reply_with_buttons,
@@ -314,8 +314,8 @@ pub async fn handle_start<T: ReplyTarget>(
     let tpl = ui();
     let buttons = inline_url_keyboard!(InlineUrlButton::new;
         [
-            (tpl.get("buttons.reference_repo"), REFERENCE_REPO_URL),
-            (tpl.get("buttons.code_owner"), CODE_OWNER_URL),
+            (tpl.get("buttons.owner_button"), OWNER_PROFILE_URL),
+            (tpl.get("buttons.main_button"), MAIN_CHANNEL_URL),
         ],
     );
 

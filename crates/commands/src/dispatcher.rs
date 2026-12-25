@@ -209,6 +209,10 @@ mod tests {
         );
         assert_eq!(calls.replies[0].1.len(), 1);
         assert_eq!(calls.replies[0].1[0].len(), 2);
+        assert_eq!(calls.replies[0].1[0][0].text, "Owner: BalaPriyan");
+        assert_eq!(calls.replies[0].1[0][0].url, "https://t.me/KingOfFondness");
+        assert_eq!(calls.replies[0].1[0][1].text, "Main");
+        assert_eq!(calls.replies[0].1[0][1].url, "https://t.me/TomanBots");
     }
 
     #[tokio::test]

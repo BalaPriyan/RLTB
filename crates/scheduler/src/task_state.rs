@@ -116,6 +116,10 @@ pub struct TaskRecord {
     pub speed_bps: f64,
     /// Estimated remaining seconds.
     pub eta_secs: Option<f64>,
+    /// Current part number (1-based) when uploading a multi-part file (`0` if single file).
+    pub parts_current: usize,
+    /// Total parts when uploading a multi-part file (`0` or `1` hides the Parts line).
+    pub parts_total: usize,
     /// Shared cooperative cancellation flag.
     pub cancelled: Arc<AtomicBool>,
     /// Flag set when `/forcestart` bypasses the download queue.
@@ -156,6 +160,8 @@ impl TaskRecord {
             total_bytes: None,
             speed_bps: 0.0,
             eta_secs: None,
+            parts_current: 0,
+            parts_total: 0,
             cancelled,
             force_dl: Arc::new(AtomicBool::new(false)),
             force_up: Arc::new(AtomicBool::new(false)),

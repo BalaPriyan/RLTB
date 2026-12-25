@@ -1,7 +1,7 @@
 {
   "buttons": {
-    "reference_repo": "Reference Repo",
-    "code_owner": "Code Owner",
+    "owner_button": "Owner: BalaPriyan",
+    "main_button": "Main",
     "back": "Back",
     "cancel": "Cancel",
     "close": "Close",
@@ -207,7 +207,8 @@
     "bar_partials": "◔,◓,◒,◑,◐,◕,●",
     "bar_empty": "○",
     "item_header": "<b>{index}.{status}:</b> <code>{name}</code>\n",
-    "item_transfer": "{bar} {pct}%\n<b>Processed:</b> {processed} / {total}\n<b>Speed:</b> {speed} | <b>ETA:</b> {eta}\n",
+    "item_transfer": "{bar} {pct}%\n<b>Processed:</b> {processed} / {total}\n{parts_line}<b>Speed:</b> {speed} | <b>ETA:</b> {eta}\n",
+    "item_parts": "<b>Parts:</b> {current}/{total}\n",
     "item_simple": "<b>Size:</b> {total}\n",
     "item_gid": "<b>Engine:</b> {engine}\n<b>GID:</b> <code>{gid}</code>\n\n",
     "page_info": "<b>Page:</b> {page}/{total_pages} | <b>Tasks:</b> {total_tasks} | <b>Step:</b> {step}\n",

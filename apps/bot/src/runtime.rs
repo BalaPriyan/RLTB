@@ -25,6 +25,7 @@ use crate::restart;
 use crate::settings_store::PendingKind;
 use crate::shutdown;
 use crate::speedtest;
+use crate::web;
 
 /// Run the MTProto update stream until a shutdown signal or `/restart` is received.
 pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
@@ -45,6 +46,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
         http,
         log_file,
         enable_shell,
+        web_port,
         secrets,
     } = boot;
 
@@ -55,6 +57,9 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
 
     let (rss_stop_tx, rss_stop_rx) = watch::channel(false);
     let rss_task = Arc::clone(&rss).spawn_monitor(client.clone(), rss_stop_rx);
+
+    let (web_stop_tx, web_stop_rx) = watch::channel(false);
+    let web_task = web::spawn_health_server(web_port, ctx.bot_username.clone(), web_stop_rx);
 
     let mut updates = client
         .stream_updates(updates, UpdatesConfiguration { catch_up: false })
@@ -609,6 +614,10 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
 
     let _ = rss_stop_tx.send(true);
     let _ = rss_task.await;
+    let _ = web_stop_tx.send(true);
+    if let Some(wt) = web_task {
+        let _ = wt.await;
+    }
 
     let aborted =
         shutdown::drain_join_set(&mut handler_tasks, shutdown::SHUTDOWN_DRAIN_TIMEOUT).await;

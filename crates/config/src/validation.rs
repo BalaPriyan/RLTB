@@ -73,6 +73,7 @@ mod tests {
             rss_delay: 600,
             rss_chat: 0,
             enable_shell: false,
+            base_url_port: 8080,
         }
     }
 
