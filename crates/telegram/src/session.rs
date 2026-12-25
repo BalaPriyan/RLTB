@@ -297,6 +297,7 @@ impl Session for MongoSession {
     fn set_update_state(&self, update: UpdateState) -> BoxFuture<'_, Result<(), Self::Error>> {
         Box::pin(async move {
             let mut entries = Vec::new();
+            let mut prune_channels: Option<Vec<String>> = None;
             {
                 let mut data = self.lock_data()?;
                 match update {
@@ -306,12 +307,13 @@ impl Session for MongoSession {
                             META_DOC_ID.to_owned(),
                             meta_to_doc(data.home_dc, &data.updates_state),
                         ));
+                        let mut active_ch = Vec::with_capacity(data.updates_state.channels.len());
                         for ch in &data.updates_state.channels {
-                            entries.push((
-                                format!("ch:{}", ch.id),
-                                doc! { "id": ch.id, "pts": ch.pts },
-                            ));
+                            let id = format!("ch:{}", ch.id);
+                            active_ch.push(id.clone());
+                            entries.push((id, doc! { "id": ch.id, "pts": ch.pts }));
                         }
+                        prune_channels = Some(active_ch);
                     }
                     UpdateState::Primary { pts, date, seq } => {
                         data.updates_state.pts = pts;
@@ -335,6 +337,9 @@ impl Session for MongoSession {
                         entries.push((format!("ch:{id}"), doc! { "id": id, "pts": pts }));
                     }
                 }
+            }
+            if let Some(active) = prune_channels {
+                self.db.session_prune_channels(&active).await?;
             }
             self.db.session_upsert_many(entries).await
         })

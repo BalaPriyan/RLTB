@@ -450,11 +450,21 @@ impl StatusUi {
         }
     }
 
-    /// Delete status entry for `sid` if no tasks remain.
+    /// Delete status entry for `sid` if no active tasks remain for that scope (chat or user).
     pub async fn cleanup_if_empty(&self, sid: i64) {
-        if self.tasks.is_empty().await
-            && let Some(removed) = self.entries.lock().await.remove(&sid)
-        {
+        let is_user = {
+            let map = self.entries.lock().await;
+            let Some(entry) = map.get(&sid) else {
+                return;
+            };
+            entry.is_user
+        };
+        let empty = if is_user {
+            self.tasks.list_filtered(Some(sid), "All").await.is_empty()
+        } else {
+            !self.tasks.has_tasks_in_chat(sid).await
+        };
+        if empty && let Some(removed) = self.entries.lock().await.remove(&sid) {
             let _ = removed.message.delete().await;
         }
     }

@@ -498,8 +498,10 @@ impl RssManager {
             }
             "tr" if is_sudo => {
                 self.feeds.write().await.clear();
-                if let Some(db) = &self.db {
-                    let _ = db.trunc_table("rss").await;
+                if let Some(db) = &self.db
+                    && let Err(err) = db.trunc_table("rss").await
+                {
+                    warn!(error = %err, "failed to truncate rss collection in MongoDB");
                 }
                 let _ = query.answer().text("RSS collection dropped.").send().await;
             }
@@ -509,15 +511,33 @@ impl RssManager {
         }
     }
 
-    /// Spawn the background RSS polling loop.
-    pub fn spawn_monitor(self: Arc<Self>, client: Client) {
+    /// Spawn the background RSS polling loop, stopping cleanly when `shutdown_rx` becomes `true`.
+    pub fn spawn_monitor(
+        self: Arc<Self>,
+        client: Client,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 let (delay, rss_chat) = self.settings.rss_config().await;
-                tokio::time::sleep(Duration::from_secs(delay.max(60))).await;
-                self.poll_once(&client, rss_chat).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(delay.max(60))) => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                        self.poll_once(&client, rss_chat).await;
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
             }
-        });
+        })
     }
 
     async fn poll_once(&self, client: &Client, default_chat: i64) {
@@ -772,11 +792,40 @@ fn extract_atom_link(block: &str) -> Option<String> {
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&amp;", "&")
+    let basic = s
+        .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+        .replace("&apos;", "'");
+    decode_numeric_xml_entities(&basic)
+}
+
+fn decode_numeric_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("&#") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(semi) = after.find(';') {
+            let body = &after[..semi];
+            let parsed =
+                if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    body.parse::<u32>().ok()
+                };
+            if let Some(ch) = parsed.and_then(char::from_u32) {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push_str("&#");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -881,5 +930,14 @@ mod tests {
         assert_eq!(url, "https://ex.com/rss");
         assert_eq!(inf, vec!["1080p", "720p"]);
         assert_eq!(exf, vec!["cam", "ts"]);
+    }
+
+    #[test]
+    fn unescapes_numeric_xml_entities() {
+        assert_eq!(
+            unescape_xml("Bob&#39;s &#x201C;Show&#x201D;"),
+            "Bob's “Show”"
+        );
+        assert_eq!(unescape_xml("keep &#bad; literal"), "keep &#bad; literal");
     }
 }

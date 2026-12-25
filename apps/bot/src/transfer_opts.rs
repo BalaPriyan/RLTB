@@ -11,12 +11,15 @@ use std::time::Duration;
 
 use grammers_client::message::{Message as GrMessage, ReplyMarkup};
 use grammers_session::types::PeerRef;
-use mltb_config::{NameSubRule, resolve_leech_split_size};
+use mltb_config::{
+    MAX_BOT_UPLOAD_BYTES, NameSubRule, max_split_bytes, resolve_leech_split_size_for,
+};
 use mltb_core::BotError;
+use mltb_downloader::common::format_bytes;
 use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::Notify;
 
 use crate::settings_store::SettingsStore;
 
@@ -105,6 +108,204 @@ pub fn resolve_upload_targets(
     }
 }
 
+/// Minimum free disk safety floor kept available beyond active task needs (`512 MiB`).
+pub const MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Initial disk reservation used when a remote file size is not known yet (`128 MiB`).
+pub const RESERVE_UNKNOWN_TASK_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Shared atomic disk-space reservation tracker across `/leech` and `/ytdl`.
+#[derive(Debug, Default)]
+pub struct DiskTracker {
+    reserved: std::sync::atomic::AtomicU64,
+}
+
+impl DiskTracker {
+    /// Construct a new empty disk reservation tracker.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            reserved: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Bytes currently reserved by active tasks.
+    #[cfg(test)]
+    #[must_use]
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved.load(Ordering::Relaxed)
+    }
+
+    /// Atomically verify `free_bytes` fits `peak_file_bytes + MIN_FREE_BYTES` beyond
+    /// existing reservations, then reserve `reserve_bytes`.
+    pub fn try_reserve(
+        self: &Arc<Self>,
+        free_bytes: Option<u64>,
+        peak_file_bytes: u64,
+        reserve_bytes: u64,
+    ) -> Result<DiskReservation, String> {
+        let mut cur = self.reserved.load(Ordering::Relaxed);
+        loop {
+            if let Some(free) = free_bytes {
+                let needed = peak_file_bytes.saturating_add(MIN_FREE_BYTES);
+                let avail = free.saturating_sub(cur);
+                if avail < needed {
+                    return Err(format_insufficient_disk(free, cur, peak_file_bytes, needed));
+                }
+            }
+            let next = cur.saturating_add(reserve_bytes);
+            match self.reserved.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Ok(DiskReservation {
+                        tracker: Arc::clone(self),
+                        held: reserve_bytes,
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+/// RAII disk reservation released (or adjusted once remote size is known) automatically.
+pub struct DiskReservation {
+    tracker: Arc<DiskTracker>,
+    held: u64,
+}
+
+impl DiskReservation {
+    /// Adjust this task's reservation once exact file size(s) become known before downloading.
+    pub fn update_for_files(
+        &mut self,
+        free_bytes: Option<u64>,
+        peak_file_bytes: u64,
+    ) -> Result<(), String> {
+        let mut cur = self.tracker.reserved.load(Ordering::Relaxed);
+        loop {
+            let others = cur.saturating_sub(self.held);
+            if let Some(free) = free_bytes {
+                let needed = peak_file_bytes.saturating_add(MIN_FREE_BYTES);
+                let avail = free.saturating_sub(others);
+                if avail < needed {
+                    return Err(format_insufficient_disk(
+                        free,
+                        others,
+                        peak_file_bytes,
+                        needed,
+                    ));
+                }
+            }
+            let next = others.saturating_add(peak_file_bytes);
+            match self.tracker.reserved.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.held = peak_file_bytes;
+                    return Ok(());
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for DiskReservation {
+    fn drop(&mut self) {
+        let mut cur = self.tracker.reserved.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(self.held);
+            match self.tracker.reserved.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+fn format_insufficient_disk(free: u64, reserved: u64, peak: u64, needed: u64) -> String {
+    if peak == 0 {
+        format!(
+            "Insufficient disk space: {} free ({} reserved by active tasks), need at least {}.",
+            format_bytes(free),
+            format_bytes(reserved),
+            format_bytes(needed),
+        )
+    } else {
+        format!(
+            "Insufficient disk space before download: need {} (incl. split headroom + {} safety margin), but only {} free ({} reserved by active tasks).",
+            format_bytes(needed),
+            format_bytes(MIN_FREE_BYTES),
+            format_bytes(free),
+            format_bytes(reserved),
+        )
+    }
+}
+
+/// Compute peak disk bytes needed for `file_sizes` using truncate-from-end in-place splitting.
+///
+/// Only `1 × split_limit` extra headroom is needed for the largest file exceeding `split_limit`
+/// (instead of `2 × total_size`).
+#[must_use]
+pub fn peak_disk_bytes_for_files(file_sizes: &[u64], split_limit: u64) -> u64 {
+    let mut total = 0u64;
+    let mut extra = 0u64;
+    for &sz in file_sizes {
+        total = total.saturating_add(sz);
+        if split_limit > 0 && sz > split_limit {
+            extra = extra.max(split_limit.min(sz));
+        }
+    }
+    total.saturating_add(extra)
+}
+
+/// Verify **before downloading** that the active uploader can deliver every resulting part.
+///
+/// Right now uploads run through the bot MTProto client (`MAX_BOT_UPLOAD_BYTES = 2000 MiB`).
+/// When `USER_SESSION_STRING` is set, the default split size is `4000 MiB`; if a file would
+/// exceed `2000 MiB` per part without a user-session MTProto uploader wired yet, reject early
+/// instead of wasting time downloading first.
+pub fn check_upload_capability(
+    known_file_sizes: Option<&[u64]>,
+    effective_split: u64,
+    has_user_session: bool,
+) -> Result<(), String> {
+    if effective_split <= MAX_BOT_UPLOAD_BYTES {
+        return Ok(());
+    }
+    let all_fit_bot = known_file_sizes
+        .is_some_and(|sizes| !sizes.is_empty() && sizes.iter().all(|&s| s <= MAX_BOT_UPLOAD_BYTES));
+    if all_fit_bot {
+        return Ok(());
+    }
+    if has_user_session {
+        Err(format!(
+            "USER_SESSION_STRING is configured (default split {}), but user-session MTProto upload transport is not implemented yet; the bot client can only upload parts up to {} ({MAX_BOT_UPLOAD_BYTES} bytes). Set LEECH_SPLIT_SIZE to {} or pass -sp 2000MB to download and split now.",
+            format_bytes(effective_split),
+            format_bytes(MAX_BOT_UPLOAD_BYTES),
+            format_bytes(MAX_BOT_UPLOAD_BYTES),
+        ))
+    } else {
+        Err(format!(
+            "Split size {} exceeds the bot upload limit ({} / {MAX_BOT_UPLOAD_BYTES} bytes).",
+            format_bytes(effective_split),
+            format_bytes(MAX_BOT_UPLOAD_BYTES),
+        ))
+    }
+}
+
 /// Streaming copy buffer size (1 MiB) so file splitting stays bounded in memory.
 const SPLIT_BUF_BYTES: usize = 1024 * 1024;
 
@@ -112,6 +313,7 @@ const SPLIT_BUF_BYTES: usize = 1024 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct TransferSettings {
     pub as_document: bool,
+    pub media_group: bool,
     pub leech_filename_prefix: String,
     pub leech_dump_chat: i64,
     pub leech_split_size: u64,
@@ -122,18 +324,72 @@ pub struct TransferSettings {
     pub name_substitute: Vec<NameSubRule>,
 }
 
-/// Bounded concurrency semaphores for `QUEUE_ALL`, `QUEUE_DOWNLOAD`, and `QUEUE_UPLOAD`.
-#[derive(Clone, Default)]
+/// Dynamic concurrency slot supporting live limit updates from `/bsetting`.
+struct DynamicSlot {
+    /// `(limit, active)` — `limit == 0` means unlimited.
+    state: std::sync::Mutex<(usize, usize)>,
+    notify: Notify,
+}
+
+impl DynamicSlot {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new((limit, 0)),
+            notify: Notify::new(),
+        })
+    }
+
+    fn set_limit(&self, limit: usize) {
+        if let Ok(mut g) = self.state.lock() {
+            g.0 = limit;
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn has_limit(&self) -> bool {
+        self.state.lock().is_ok_and(|g| g.0 > 0)
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<SlotGuard> {
+        let mut g = self.state.lock().ok()?;
+        if g.0 == 0 || g.1 < g.0 {
+            g.1 += 1;
+            Some(SlotGuard(Arc::clone(self)))
+        } else {
+            None
+        }
+    }
+}
+
+struct SlotGuard(Arc<DynamicSlot>);
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.state.lock() {
+            g.1 = g.1.saturating_sub(1);
+        }
+        self.0.notify.notify_waiters();
+    }
+}
+
+/// Live-updatable bounded concurrency limits for `QUEUE_ALL`, `QUEUE_DOWNLOAD`, and `QUEUE_UPLOAD`.
+#[derive(Clone)]
 pub struct QueueLimits {
-    all: Option<Arc<Semaphore>>,
-    download: Option<Arc<Semaphore>>,
-    upload: Option<Arc<Semaphore>>,
+    all: Arc<DynamicSlot>,
+    download: Arc<DynamicSlot>,
+    upload: Arc<DynamicSlot>,
+}
+
+impl Default for QueueLimits {
+    fn default() -> Self {
+        Self::new(0, 0, 0)
+    }
 }
 
 /// Held permits released automatically when a download or upload phase finishes or drops.
 pub struct PhasePermits {
-    _all: Option<OwnedSemaphorePermit>,
-    _phase: Option<OwnedSemaphorePermit>,
+    _all: Option<SlotGuard>,
+    _phase: Option<SlotGuard>,
 }
 
 impl QueueLimits {
@@ -141,22 +397,29 @@ impl QueueLimits {
     #[must_use]
     pub fn new(queue_all: usize, queue_download: usize, queue_upload: usize) -> Self {
         Self {
-            all: (queue_all > 0).then(|| Arc::new(Semaphore::new(queue_all))),
-            download: (queue_download > 0).then(|| Arc::new(Semaphore::new(queue_download))),
-            upload: (queue_upload > 0).then(|| Arc::new(Semaphore::new(queue_upload))),
+            all: DynamicSlot::new(queue_all),
+            download: DynamicSlot::new(queue_download),
+            upload: DynamicSlot::new(queue_upload),
         }
     }
 
-    /// True if acquiring a download permit may wait on a semaphore.
-    #[must_use]
-    pub fn has_download_limit(&self) -> bool {
-        self.all.is_some() || self.download.is_some()
+    /// Update all three queue limits live from `/bsetting`, immediately waking waiting tasks.
+    pub fn set_limits(&self, queue_all: usize, queue_download: usize, queue_upload: usize) {
+        self.all.set_limit(queue_all);
+        self.download.set_limit(queue_download);
+        self.upload.set_limit(queue_upload);
     }
 
-    /// True if acquiring an upload permit may wait on a semaphore.
+    /// True if acquiring a download permit may wait on a limit.
+    #[must_use]
+    pub fn has_download_limit(&self) -> bool {
+        self.all.has_limit() || self.download.has_limit()
+    }
+
+    /// True if acquiring an upload permit may wait on a limit.
     #[must_use]
     pub fn has_upload_limit(&self) -> bool {
-        self.all.is_some() || self.upload.is_some()
+        self.all.has_limit() || self.upload.has_limit()
     }
 
     /// Acquire download permits cooperatively, aborting on `cancelled` or bypassing on `force`.
@@ -172,14 +435,14 @@ impl QueueLimits {
                 _phase: None,
             });
         }
-        let all = acquire_opt(&self.all, cancelled, force_flag, force_notify).await?;
+        let all = acquire_slot(&self.all, cancelled, force_flag, force_notify).await?;
         if force_flag.load(Ordering::Relaxed) {
             return Ok(PhasePermits {
                 _all: all,
                 _phase: None,
             });
         }
-        let phase = acquire_opt(&self.download, cancelled, force_flag, force_notify).await?;
+        let phase = acquire_slot(&self.download, cancelled, force_flag, force_notify).await?;
         Ok(PhasePermits {
             _all: all,
             _phase: phase,
@@ -199,14 +462,14 @@ impl QueueLimits {
                 _phase: None,
             });
         }
-        let all = acquire_opt(&self.all, cancelled, force_flag, force_notify).await?;
+        let all = acquire_slot(&self.all, cancelled, force_flag, force_notify).await?;
         if force_flag.load(Ordering::Relaxed) {
             return Ok(PhasePermits {
                 _all: all,
                 _phase: None,
             });
         }
-        let phase = acquire_opt(&self.upload, cancelled, force_flag, force_notify).await?;
+        let phase = acquire_slot(&self.upload, cancelled, force_flag, force_notify).await?;
         Ok(PhasePermits {
             _all: all,
             _phase: phase,
@@ -214,18 +477,12 @@ impl QueueLimits {
     }
 }
 
-async fn acquire_opt(
-    sem: &Option<Arc<Semaphore>>,
+async fn acquire_slot(
+    slot: &Arc<DynamicSlot>,
     cancelled: &Arc<AtomicBool>,
     force_flag: &Arc<AtomicBool>,
     force_notify: &Arc<Notify>,
-) -> Result<Option<OwnedSemaphorePermit>, BotError> {
-    let Some(s) = sem else {
-        return Ok(None);
-    };
-    if force_flag.load(Ordering::Relaxed) {
-        return Ok(None);
-    }
+) -> Result<Option<SlotGuard>, BotError> {
     let cancel_fut = async {
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
@@ -235,12 +492,24 @@ async fn acquire_opt(
             tick.tick().await;
         }
     };
-    tokio::select! {
-        permit = Arc::clone(s).acquire_owned() => {
-            permit.map(Some).map_err(|_| BotError::Download("queue semaphore closed".into()))
+    tokio::pin!(cancel_fut);
+
+    loop {
+        if force_flag.load(Ordering::Relaxed) {
+            return Ok(None);
         }
-        () = force_notify.notified() => Ok(None),
-        () = cancel_fut => Err(BotError::Download("Stopped by User!".into())),
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(BotError::Download("Stopped by User!".into()));
+        }
+        let notified = slot.notify.notified();
+        if let Some(guard) = slot.try_acquire() {
+            return Ok(Some(guard));
+        }
+        tokio::select! {
+            () = notified => {}
+            () = force_notify.notified() => return Ok(None),
+            () = &mut cancel_fut => return Err(BotError::Download("Stopped by User!".into())),
+        }
     }
 }
 
@@ -312,13 +581,19 @@ pub fn is_extension_allowed(
     true
 }
 
-/// Compute part sizes for splitting `total_bytes` given `max_part` and `equal_splits`.
+/// Compute part sizes for splitting `total_bytes` given `max_part`, `equal_splits`,
+/// and `has_user_session`.
 ///
-/// `max_part == 0` selects automatic splitting at [`mltb_config::MAX_BOT_UPLOAD_BYTES`], and
-/// values above the bot upload limit are clamped down to it.
+/// `max_part == 0` selects automatic splitting at [`mltb_config::max_split_bytes`], and
+/// values above that limit are clamped down to it.
 #[must_use]
-pub fn plan_split_sizes(total_bytes: u64, max_part: u64, equal_splits: bool) -> Vec<u64> {
-    let limit = resolve_leech_split_size(max_part);
+pub fn plan_split_sizes_for(
+    total_bytes: u64,
+    max_part: u64,
+    equal_splits: bool,
+    has_user_session: bool,
+) -> Vec<u64> {
+    let limit = resolve_leech_split_size_for(max_part, has_user_session);
     if total_bytes <= limit {
         return vec![total_bytes];
     }
@@ -339,6 +614,13 @@ pub fn plan_split_sizes(total_bytes: u64, max_part: u64, equal_splits: bool) -> 
     }
 }
 
+/// Compute part sizes for bot-only uploads (`0` -> `MAX_BOT_UPLOAD_BYTES`).
+#[cfg(test)]
+#[must_use]
+pub fn plan_split_sizes(total_bytes: u64, max_part: u64, equal_splits: bool) -> Vec<u64> {
+    plan_split_sizes_for(total_bytes, max_part, equal_splits, false)
+}
+
 /// Build split part filename matching `SPLIT_EXT_SUFFIX`.
 #[must_use]
 pub fn split_part_name(file_name: &str, part_num: usize, ext_suffix: bool) -> String {
@@ -351,18 +633,31 @@ pub fn split_part_name(file_name: &str, part_num: usize, ext_suffix: bool) -> St
     }
 }
 
-/// Stream-split `path` into `out_dir` if its size exceeds `max_part_bytes`
-/// (`0` = automatic at [`mltb_config::MAX_BOT_UPLOAD_BYTES`]).
+/// Stream-split `path` into `out_dir` **in place** (cutting from the end back to start and
+/// truncating the source file after each part is flushed), so peak extra disk space is only
+/// `1 × split_limit` (~2 GiB) instead of `2 × file_size` (vital for 6 GB - 200 GB+ files).
 ///
-/// Returns `[path]` unchanged when splitting is not needed.
-pub async fn split_file_if_needed(
+/// Emits progress via `on_progress(bytes_copied, total_to_copy)` and aborts promptly when
+/// `cancelled` flips to `true`. Returns `[path]` unchanged when splitting is not needed.
+#[allow(clippy::too_many_arguments)]
+pub async fn split_file_if_needed_with_progress<F, Fut>(
     path: &Path,
     out_dir: &Path,
     max_part_bytes: u64,
     equal_splits: bool,
     ext_suffix: bool,
-) -> Result<Vec<PathBuf>, BotError> {
-    let limit = resolve_leech_split_size(max_part_bytes);
+    has_user_session: bool,
+    cancelled: &Arc<AtomicBool>,
+    mut on_progress: F,
+) -> Result<Vec<PathBuf>, BotError>
+where
+    F: FnMut(u64, u64) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let limit = resolve_leech_split_size_for(max_part_bytes, has_user_session);
+    if limit > max_split_bytes(has_user_session) {
+        return Err(BotError::Upload("split limit exceeds maximum".into()));
+    }
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot stat file for split: {e}")))?;
@@ -370,45 +665,119 @@ pub async fn split_file_if_needed(
     if total <= limit {
         return Ok(vec![path.to_path_buf()]);
     }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(BotError::Upload("Stopped by User!".into()));
+    }
 
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file.bin".to_owned());
-    let plan = plan_split_sizes(total, limit, equal_splits);
-    let mut src = File::open(path)
+    let plan = plan_split_sizes_for(total, limit, equal_splits, has_user_session);
+    let mut ranges = Vec::with_capacity(plan.len());
+    let mut offset = 0u64;
+    for len in plan {
+        ranges.push((offset, len));
+        offset = offset.saturating_add(len);
+    }
+
+    let bytes_to_copy = total.saturating_sub(ranges.first().map_or(0, |r| r.1));
+    let mut copied = 0u64;
+    let mut last_emit = std::time::Instant::now();
+    let mut outputs = vec![PathBuf::new(); ranges.len()];
+
+    let mut src = tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot open file for split: {e}")))?;
     let mut buf = vec![0u8; SPLIT_BUF_BYTES];
-    let mut outputs = Vec::with_capacity(plan.len());
 
-    for (idx, part_len) in plan.into_iter().enumerate() {
+    // Cut parts from the end down to part 2, shrinking the source after each part is safely flushed.
+    for idx in (1..ranges.len()).rev() {
+        let (start, part_len) = ranges[idx];
         let part_path = out_dir.join(split_part_name(&file_name, idx + 1, ext_suffix));
+        src.seek(std::io::SeekFrom::Start(start))
+            .await
+            .map_err(|e| BotError::Upload(format!("seek error while splitting: {e}")))?;
         let mut dst = File::create(&part_path)
             .await
             .map_err(|e| BotError::Upload(format!("cannot create split part: {e}")))?;
         let mut left = part_len;
         while left > 0 {
-            let want = buf.len().min(left as usize);
+            if cancelled.load(Ordering::Relaxed) {
+                drop(dst);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(BotError::Upload("Stopped by User!".into()));
+            }
+            let want = buf.len().min(usize::try_from(left).unwrap_or(buf.len()));
             let n = src
                 .read(&mut buf[..want])
                 .await
                 .map_err(|e| BotError::Upload(format!("read error while splitting: {e}")))?;
             if n == 0 {
-                break;
+                drop(dst);
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(BotError::Upload("unexpected EOF while splitting".into()));
             }
             dst.write_all(&buf[..n])
                 .await
                 .map_err(|e| BotError::Upload(format!("write error while splitting: {e}")))?;
-            left -= n as u64;
+            let n_u64 = u64::try_from(n).unwrap_or(0);
+            left = left.saturating_sub(n_u64);
+            copied = copied.saturating_add(n_u64);
+            if last_emit.elapsed() >= Duration::from_millis(500) {
+                on_progress(copied, bytes_to_copy).await;
+                last_emit = std::time::Instant::now();
+            }
         }
         dst.flush()
             .await
             .map_err(|e| BotError::Upload(format!("flush error while splitting: {e}")))?;
-        outputs.push(part_path);
+        drop(dst);
+        // Immediately reclaim disk space before writing the next part.
+        src.set_len(start)
+            .await
+            .map_err(|e| BotError::Upload(format!("truncate error while splitting: {e}")))?;
+        outputs[idx] = part_path;
     }
 
+    // Close handle before renaming on Windows so part 1 reuses the remaining bytes with zero copy.
+    drop(src);
+    let part1_path = out_dir.join(split_part_name(&file_name, 1, ext_suffix));
+    if part1_path != path {
+        tokio::fs::rename(path, &part1_path)
+            .await
+            .map_err(|e| BotError::Upload(format!("rename error for first split part: {e}")))?;
+    }
+    outputs[0] = part1_path;
+    on_progress(bytes_to_copy, bytes_to_copy).await;
+
     Ok(outputs)
+}
+
+/// Convenience wrapper without progress callbacks (used in unit tests).
+#[cfg(test)]
+pub async fn split_file_if_needed(
+    path: &Path,
+    out_dir: &Path,
+    max_part_bytes: u64,
+    equal_splits: bool,
+    ext_suffix: bool,
+) -> Result<Vec<PathBuf>, BotError> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    split_file_if_needed_with_progress(
+        path,
+        out_dir,
+        max_part_bytes,
+        equal_splits,
+        ext_suffix,
+        false,
+        &cancel,
+        |_, _| async {},
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -527,7 +896,77 @@ mod tests {
             combined.extend(tokio::fs::read(p).await.unwrap());
         }
         assert_eq!(combined, payload);
+        // Original unsplit file was renamed in place (zero duplicate leftover).
+        assert!(!src.exists());
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn split_plan_supports_2gb_bot_and_4gb_user_session_and_200gb_file() {
+        let bot_max = mltb_config::MAX_BOT_UPLOAD_BYTES;
+        let user_max = mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES;
+        let six_gb = 6 * 1024 * 1024 * 1024_u64;
+        let two_hundred_gb = 200 * 1024 * 1024 * 1024_u64;
+
+        let p_bot_6 = plan_split_sizes_for(six_gb, 0, false, false);
+        assert_eq!(p_bot_6.iter().sum::<u64>(), six_gb);
+        assert!(p_bot_6.iter().all(|&s| s <= bot_max));
+        assert_eq!(p_bot_6.len(), 4); // 6 GiB / 2000 MiB = 3.072 -> 4 parts
+
+        let p_user_6 = plan_split_sizes_for(six_gb, 0, false, true);
+        assert_eq!(p_user_6.iter().sum::<u64>(), six_gb);
+        assert!(p_user_6.iter().all(|&s| s <= user_max));
+        assert_eq!(p_user_6.len(), 2); // 6 GiB / 4000 MiB -> 2 parts
+
+        let p_bot_200 = plan_split_sizes_for(two_hundred_gb, 0, false, false);
+        assert_eq!(p_bot_200.iter().sum::<u64>(), two_hundred_gb);
+        assert!(p_bot_200.iter().all(|&s| s <= bot_max));
+        assert_eq!(p_bot_200.len(), 103);
+    }
+
+    #[test]
+    fn preflight_disk_and_upload_capability_checks() {
+        let bot_max = mltb_config::MAX_BOT_UPLOAD_BYTES;
+        let user_max = mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES;
+        let six_gb = 6 * 1024 * 1024 * 1024_u64;
+        let two_hundred_gb = 200 * 1024 * 1024 * 1024_u64;
+
+        // Peak disk uses 1x split_limit headroom instead of 2x total file size.
+        assert_eq!(peak_disk_bytes_for_files(&[500], bot_max), 500);
+        assert_eq!(
+            peak_disk_bytes_for_files(&[two_hundred_gb], bot_max),
+            two_hundred_gb + bot_max
+        );
+
+        // Bot mode (2000 MiB split) always passes upload capability for 6 GB & 200 GB.
+        assert!(check_upload_capability(Some(&[six_gb]), bot_max, false).is_ok());
+        assert!(check_upload_capability(Some(&[two_hundred_gb]), bot_max, false).is_ok());
+
+        // USER_SESSION_STRING mode (4000 MiB split): small file passes, >2000 MiB fails early.
+        assert!(check_upload_capability(Some(&[1024]), user_max, true).is_ok());
+        let err = check_upload_capability(Some(&[six_gb]), user_max, true)
+            .err()
+            .unwrap_or_default();
+        assert!(err.contains("USER_SESSION_STRING"), "unexpected: {err}");
+        assert!(check_upload_capability(None, user_max, true).is_err());
+
+        // Atomic DiskTracker prevents overcommit and releases on drop.
+        let tracker = Arc::new(DiskTracker::new());
+        let mut r1 = tracker
+            .try_reserve(Some(10 * 1024 * 1024 * 1024), 1024, 1024)
+            .unwrap();
+        let peak_6 = peak_disk_bytes_for_files(&[six_gb], bot_max);
+        assert!(
+            r1.update_for_files(Some(10 * 1024 * 1024 * 1024), peak_6)
+                .is_ok()
+        );
+        assert!(
+            tracker
+                .try_reserve(Some(10 * 1024 * 1024 * 1024), peak_6, peak_6)
+                .is_err()
+        );
+        drop(r1);
+        assert_eq!(tracker.reserved_bytes(), 0);
     }
 
     #[tokio::test]
@@ -563,5 +1002,24 @@ mod tests {
 
         drop(p1);
         assert!(q.acquire_download(&c, &f, &n).await.is_ok());
+
+        // Live limit update wakes waiting task immediately.
+        let p_hold = q.acquire_download(&c, &f, &n).await.unwrap();
+        let q2 = q.clone();
+        let waiter = tokio::spawn(async move {
+            let c2 = Arc::new(AtomicBool::new(false));
+            let f2 = Arc::new(AtomicBool::new(false));
+            let n2 = Arc::new(Notify::new());
+            q2.acquire_download(&c2, &f2, &n2).await.is_ok()
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        q.set_limits(0, 2, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        drop(p_hold);
     }
 }

@@ -328,6 +328,32 @@ where
     F: Fn(SftpProgress) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    download_sftp_checked(
+        url,
+        out_dir,
+        custom_name,
+        cancelled,
+        |_| Ok(()),
+        on_progress,
+    )
+    .await
+}
+
+/// Download an `sftp://` URL, invoking `on_size_check(remote_size)` after `stat`
+/// and **before** opening or reading the remote file.
+pub async fn download_sftp_checked<C, F, Fut>(
+    url: &str,
+    out_dir: &Path,
+    custom_name: Option<&str>,
+    cancelled: Arc<AtomicBool>,
+    on_size_check: C,
+    on_progress: F,
+) -> Result<SftpDownloadResult, BotError>
+where
+    C: FnOnce(Option<u64>) -> Result<(), BotError>,
+    F: Fn(SftpProgress) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let target = parse_sftp_url(url)?;
     let addrs = mltb_security::resolve_public_host_port(
         &target.host,
@@ -440,6 +466,10 @@ where
         .await
         .ok()
         .and_then(|m| m.size);
+    if let Err(err) = on_size_check(total) {
+        let _ = sftp.close().await;
+        return Err(err);
+    }
 
     let mut remote_file = sftp
         .open_with_flags(&target.remote_path, OpenFlags::READ)

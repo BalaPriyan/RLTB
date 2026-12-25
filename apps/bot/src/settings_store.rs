@@ -111,20 +111,32 @@ pub struct RuntimeSettings {
 }
 
 impl RuntimeSettings {
-    /// Convert current bot-wide transfer settings into [`TransferSettings`].
+    /// Convert current bot-wide transfer settings into [`TransferSettings`]
+    /// using the active session mode (`USER_SESSION_STRING` present or not).
     #[must_use]
-    pub fn to_transfer_settings(&self) -> TransferSettings {
+    pub fn to_transfer_settings_for(&self, has_user_session: bool) -> TransferSettings {
         TransferSettings {
             as_document: self.as_document,
+            media_group: false,
             leech_filename_prefix: self.leech_filename_prefix.clone(),
             leech_dump_chat: self.leech_dump_chat,
-            leech_split_size: mltb_config::resolve_leech_split_size(self.leech_split_size),
+            leech_split_size: mltb_config::resolve_leech_split_size_for(
+                self.leech_split_size,
+                has_user_session,
+            ),
             equal_splits: self.equal_splits,
             split_ext_suffix: self.split_ext_suffix,
             excluded_extensions: parse_extensions(&self.excluded_extensions),
             included_extensions: parse_extensions(&self.included_extensions),
             name_substitute: parse_name_substitutions(&self.name_substitute),
         }
+    }
+
+    /// Convert current bot-wide transfer settings into [`TransferSettings`] (bot-only default).
+    #[cfg(test)]
+    #[must_use]
+    pub fn to_transfer_settings(&self) -> TransferSettings {
+        self.to_transfer_settings_for(false)
     }
 
     /// Encode all editable settings as a non-secret MongoDB `settings.config` document.
@@ -181,8 +193,7 @@ impl UserSettings {
             leech_split_size: doc
                 .get_i64("LEECH_SPLIT_SIZE")
                 .ok()
-                .and_then(|v| u64::try_from(v).ok())
-                .map(mltb_config::resolve_leech_split_size),
+                .and_then(|v| u64::try_from(v).ok()),
             name_substitute: doc.get_str("NAME_SUBSTITUTE").ok().map(str::to_owned),
             excluded_extensions: doc.get_str("EXCLUDED_EXTENSIONS").ok().map(str::to_owned),
             included_extensions: doc.get_str("INCLUDED_EXTENSIONS").ok().map(str::to_owned),
@@ -262,16 +273,20 @@ impl UserSettings {
     }
 }
 
-/// Merge global `RuntimeSettings` with optional per-user overrides into effective [`TransferSettings`].
+/// Merge global `RuntimeSettings` with optional per-user overrides for the active session mode.
 #[must_use]
-pub fn merge_transfer_settings(
+pub fn merge_transfer_settings_for(
     global: &RuntimeSettings,
     user: Option<&UserSettings>,
+    has_user_session: bool,
 ) -> TransferSettings {
-    let mut base = global.to_transfer_settings();
+    let mut base = global.to_transfer_settings_for(has_user_session);
     if let Some(u) = user {
         if let Some(v) = u.as_document {
             base.as_document = v;
+        }
+        if let Some(v) = u.media_group {
+            base.media_group = v;
         }
         if let Some(v) = u.equal_splits {
             base.equal_splits = v;
@@ -286,7 +301,7 @@ pub fn merge_transfer_settings(
             base.leech_dump_chat = v;
         }
         if let Some(v) = u.leech_split_size {
-            base.leech_split_size = mltb_config::resolve_leech_split_size(v);
+            base.leech_split_size = mltb_config::resolve_leech_split_size_for(v, has_user_session);
         }
         if let Some(ref v) = u.excluded_extensions {
             base.excluded_extensions = parse_extensions(v);
@@ -299,6 +314,16 @@ pub fn merge_transfer_settings(
         }
     }
     base
+}
+
+/// Merge global `RuntimeSettings` with optional per-user overrides (bot-only default).
+#[cfg(test)]
+#[must_use]
+pub fn merge_transfer_settings(
+    global: &RuntimeSettings,
+    user: Option<&UserSettings>,
+) -> TransferSettings {
+    merge_transfer_settings_for(global, user, false)
 }
 
 /// Format an extension set sorted as a space-separated string.
@@ -348,6 +373,9 @@ pub struct SettingsStore {
     dm_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
     bot_username: RwLock<String>,
     session: RwLock<Option<Arc<mltb_telegram::MongoSession>>>,
+    queues: RwLock<Option<crate::transfer_opts::QueueLimits>>,
+    task_limits: RwLock<(usize, usize)>,
+    has_user_session: std::sync::atomic::AtomicBool,
     db: Option<Arc<MongoDatabase>>,
     status_ui: Arc<StatusUi>,
     prompts: Mutex<HashMap<(i64, i64), PendingPrompt>>,
@@ -370,11 +398,27 @@ impl SettingsStore {
             dm_peers: RwLock::new(HashMap::new()),
             bot_username: RwLock::new(String::new()),
             session: RwLock::new(None),
+            queues: RwLock::new(None),
+            task_limits: RwLock::new((0, 0)),
+            has_user_session: std::sync::atomic::AtomicBool::new(false),
             db,
             status_ui,
             prompts: Mutex::new(HashMap::new()),
             secrets,
         }
+    }
+
+    /// Store whether `USER_SESSION_STRING` is configured (switches default split 2000 MiB -> 4000 MiB).
+    pub fn set_has_user_session(&self, has_user_session: bool) {
+        self.has_user_session
+            .store(has_user_session, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Return `true` when `USER_SESSION_STRING` is configured.
+    #[must_use]
+    pub fn has_user_session(&self) -> bool {
+        self.has_user_session
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Store the bot username used to build `Start Bot in DM` deep links.
@@ -390,6 +434,21 @@ impl SettingsStore {
     /// Attach the persistent `MongoSession` so `LEECH_DUMP_CHAT` resolves across restarts.
     pub async fn set_session(&self, session: Arc<mltb_telegram::MongoSession>) {
         *self.session.write().await = Some(session);
+    }
+
+    /// Attach live [`crate::transfer_opts::QueueLimits`] so `/bsetting` updates take effect immediately.
+    pub async fn set_queues(&self, queues: crate::transfer_opts::QueueLimits) {
+        *self.queues.write().await = Some(queues);
+    }
+
+    /// Configure `(USER_MAX_TASKS, BOT_MAX_TASKS)` (`0` = unlimited).
+    pub async fn set_task_limits(&self, user_max: usize, bot_max: usize) {
+        *self.task_limits.write().await = (user_max, bot_max);
+    }
+
+    /// Return configured `(USER_MAX_TASKS, BOT_MAX_TASKS)` (`0` = unlimited).
+    pub async fn task_limits(&self) -> (usize, usize) {
+        *self.task_limits.read().await
     }
 
     /// Record that `user_id` has started/messaged the bot in DM (persisted in MongoDB `users`).
@@ -510,7 +569,7 @@ impl SettingsStore {
         let g = self.global.read().await;
         let users = self.users.read().await;
         let u = user_id.and_then(|id| users.get(&id));
-        merge_transfer_settings(&g, u)
+        merge_transfer_settings_for(&g, u, self.has_user_session())
     }
 
     /// Current `INCOMPLETE_TASK_NOTIFIER` boolean flag.
@@ -609,19 +668,37 @@ impl SettingsStore {
                 n.to_string()
             }
             "LEECH_SPLIT_SIZE" => {
-                let n = if val == "-" {
+                let has_sess = self.has_user_session();
+                let max = mltb_config::max_split_bytes(has_sess);
+                let raw_n = if val == "-" {
                     0
                 } else {
-                    val.parse::<u64>().map_err(|_| {
+                    mltb_config::environment::parse_size_bytes(val).ok_or_else(|| {
                         format!(
-                            "Enter bytes (0 or - for auto, max {})",
-                            mltb_config::MAX_BOT_UPLOAD_BYTES
+                            "Enter bytes or size like 500MB / 1.5GB / 2GB (0 or - for auto, max {})",
+                            mltb_downloader::common::format_bytes(max)
                         )
                     })?
                 };
-                let resolved = mltb_config::resolve_leech_split_size(n);
-                g.leech_split_size = resolved;
-                resolved.to_string()
+                if raw_n == 0 {
+                    g.leech_split_size = 0;
+                    format!(
+                        "auto ({} / {max} bytes)",
+                        mltb_downloader::common::format_bytes(max)
+                    )
+                } else if raw_n > max {
+                    g.leech_split_size = max;
+                    format!(
+                        "{} ({max} bytes, clamped to max)",
+                        mltb_downloader::common::format_bytes(max)
+                    )
+                } else {
+                    g.leech_split_size = raw_n;
+                    format!(
+                        "{} ({raw_n} bytes)",
+                        mltb_downloader::common::format_bytes(raw_n)
+                    )
+                }
             }
             "EXCLUDED_EXTENSIONS" => {
                 g.excluded_extensions = clear_if_dash(val);
@@ -677,15 +754,21 @@ impl SettingsStore {
             _ => return Err(format!("Unknown setting: {key}")),
         };
         let doc = g.to_doc();
+        let (qa, qd, qu) = (g.queue_all, g.queue_download, g.queue_upload);
+        let update_queues = matches!(key, "QUEUE_ALL" | "QUEUE_DOWNLOAD" | "QUEUE_UPLOAD");
         let truncate_tasks = key == "INCOMPLETE_TASK_NOTIFIER" && !g.incomplete_task_notifier;
         drop(g);
+
+        if update_queues && let Some(q) = self.queues.read().await.as_ref() {
+            q.set_limits(qa, qd, qu);
+        }
 
         if let Some(db) = &self.db {
             if let Err(err) = db.update_config(doc).await {
                 warn!(key, error = %err, "failed to persist bot setting to MongoDB");
             }
-            if truncate_tasks {
-                let _ = db.trunc_table("tasks").await;
+            if truncate_tasks && let Err(err) = db.trunc_table("tasks").await {
+                warn!(error = %err, "failed to truncate tasks collection in MongoDB");
             }
         }
         Ok(summary)
@@ -808,6 +891,9 @@ impl SettingsStore {
         self.status_ui
             .set_refresh_interval(base.status_update_interval);
         self.status_ui.set_status_limit(base.status_limit);
+        if let Some(q) = self.queues.read().await.as_ref() {
+            q.set_limits(base.queue_all, base.queue_download, base.queue_upload);
+        }
         *self.global.write().await = base.clone();
         if let Some(db) = &self.db
             && let Err(err) = db.update_config(base.to_doc()).await
@@ -868,20 +954,42 @@ impl SettingsStore {
                     .map_or_else(|| "default".to_owned(), |n| n.to_string())
             }
             "LEECH_SPLIT_SIZE" => {
-                entry.leech_split_size = if val == "-" {
-                    None
+                let has_sess = self.has_user_session();
+                let max = mltb_config::max_split_bytes(has_sess);
+                if val == "-" {
+                    entry.leech_split_size = None;
+                    format!(
+                        "default (auto {})",
+                        mltb_downloader::common::format_bytes(max)
+                    )
                 } else {
-                    let n = val.parse::<u64>().map_err(|_| {
+                    let raw_n =
+                        mltb_config::environment::parse_size_bytes(val).ok_or_else(|| {
+                            format!(
+                                "Enter bytes or size like 500MB / 1.5GB / 2GB (0 for auto, - to reset, max {})",
+                                mltb_downloader::common::format_bytes(max)
+                            )
+                        })?;
+                    if raw_n == 0 {
+                        entry.leech_split_size = Some(0);
                         format!(
-                            "Enter bytes (0 for auto, - to reset, max {})",
-                            mltb_config::MAX_BOT_UPLOAD_BYTES
+                            "auto ({} / {max} bytes)",
+                            mltb_downloader::common::format_bytes(max)
                         )
-                    })?;
-                    Some(mltb_config::resolve_leech_split_size(n))
-                };
-                entry
-                    .leech_split_size
-                    .map_or_else(|| "default".to_owned(), |n| n.to_string())
+                    } else if raw_n > max {
+                        entry.leech_split_size = Some(max);
+                        format!(
+                            "{} ({max} bytes, clamped to max)",
+                            mltb_downloader::common::format_bytes(max)
+                        )
+                    } else {
+                        entry.leech_split_size = Some(raw_n);
+                        format!(
+                            "{} ({raw_n} bytes)",
+                            mltb_downloader::common::format_bytes(raw_n)
+                        )
+                    }
+                }
             }
             "NAME_SUBSTITUTE" => {
                 entry.name_substitute = opt_string(val);
@@ -1001,11 +1109,30 @@ impl SettingsStore {
         (text, bm.build_menu(2, 2, 4))
     }
 
-    fn bot_var_editor(g: &RuntimeSettings, key: &str, page: usize) -> (String, ReplyMarkup) {
+    fn bot_var_editor(
+        g: &RuntimeSettings,
+        key: &str,
+        page: usize,
+        has_user_session: bool,
+    ) -> (String, ReplyMarkup) {
         let cur = Self::get_bot_var_value(g, key).unwrap_or_default();
         let display = escape_html(empty_or(&cur, "None"));
+        let extra_hint = if key == "LEECH_SPLIT_SIZE" {
+            let max = mltb_config::max_split_bytes(has_user_session);
+            let mode = if has_user_session {
+                "4000 MiB default — USER_SESSION_STRING set"
+            } else {
+                "2000 MiB default — bot mode"
+            };
+            format!(
+                "\n<i>0 or - = auto ({}, {mode}). Accepts bytes or e.g. </i><code>500MB</code>, <code>1.5GB</code>, <code>2GB</code>.",
+                mltb_downloader::common::format_bytes(max)
+            )
+        } else {
+            String::new()
+        };
         let text = format!(
-            "Send a valid value for <code>{key}</code>.\n<b>Current value:</b> <code>{display}</code>\n<i>Send </i><code>-</code><i> to clear. Timeout: 60 sec.</i>"
+            "Send a valid value for <code>{key}</code>.\n<b>Current value:</b> <code>{display}</code>{extra_hint}\n<i>Send </i><code>-</code><i> to clear. Timeout: 60 sec.</i>"
         );
         let mut bm = ButtonMaker::new();
         if is_bool_bot_var(key) {
@@ -1051,6 +1178,7 @@ impl SettingsStore {
         user_id: i64,
         g: &RuntimeSettings,
         u: Option<&UserSettings>,
+        has_user_session: bool,
     ) -> (String, ReplyMarkup) {
         let eff_doc = u.and_then(|x| x.as_document).unwrap_or(g.as_document);
         let eff_eq = u.and_then(|x| x.equal_splits).unwrap_or(g.equal_splits);
@@ -1064,10 +1192,21 @@ impl SettingsStore {
         let eff_dump = u
             .and_then(|x| x.leech_dump_chat)
             .unwrap_or(g.leech_dump_chat);
-        let eff_split = mltb_config::resolve_leech_split_size(
-            u.and_then(|x| x.leech_split_size)
-                .unwrap_or(g.leech_split_size),
-        );
+        let raw_split = u
+            .and_then(|x| x.leech_split_size)
+            .unwrap_or(g.leech_split_size);
+        let eff_split = mltb_config::resolve_leech_split_size_for(raw_split, has_user_session);
+        let split_label = if raw_split == 0 {
+            format!(
+                "{} (auto)",
+                mltb_downloader::common::format_bytes(eff_split)
+            )
+        } else {
+            format!(
+                "{} ({eff_split} B)",
+                mltb_downloader::common::format_bytes(eff_split)
+            )
+        };
         let eff_excl = u
             .and_then(|x| x.excluded_extensions.as_deref())
             .unwrap_or(&g.excluded_extensions);
@@ -1083,7 +1222,7 @@ impl SettingsStore {
 <b>As Document:</b> <code>{eff_doc}</code> | <b>Equal Splits:</b> <code>{eff_eq}</code>\n\
 <b>Split Ext Suffix:</b> <code>{eff_ext}</code> | <b>Media Group:</b> <code>{eff_mg}</code>\n\
 <b>Prefix:</b> <code>{}</code>\n\
-<b>Dump Chat:</b> <code>{eff_dump}</code> | <b>Split Size:</b> <code>{eff_split}</code>\n\
+<b>Dump Chat:</b> <code>{eff_dump}</code> | <b>Split Size:</b> <code>{split_label}</code>\n\
 <b>Excluded Ext:</b> <code>{}</code>\n\
 <b>Included Ext:</b> <code>{}</code>\n\
 <b>Name Substitute:</b> <code>{}</code>",
@@ -1218,7 +1357,7 @@ impl SettingsStore {
                     .await;
                 let _ = query.answer().send().await;
                 let g = self.global.read().await;
-                let (text, markup) = Self::bot_var_editor(&g, &key, page);
+                let (text, markup) = Self::bot_var_editor(&g, &key, page, self.has_user_session());
                 drop(g);
                 if let Ok(msg) = query.load_message().await {
                     let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
@@ -1296,7 +1435,8 @@ impl SettingsStore {
         };
         let g = self.global.read().await;
         let users = self.users.read().await;
-        let (text, markup) = Self::user_settings_menu(uid, &g, users.get(&uid));
+        let (text, markup) =
+            Self::user_settings_menu(uid, &g, users.get(&uid), self.has_user_session());
         drop(users);
         drop(g);
         let _ = message
@@ -1333,7 +1473,8 @@ impl SettingsStore {
                 self.reset_user_settings(clicker).await;
                 let _ = query.answer().text("User settings reset.").send().await;
                 let g = self.global.read().await;
-                let (text, markup) = Self::user_settings_menu(clicker, &g, None);
+                let (text, markup) =
+                    Self::user_settings_menu(clicker, &g, None, self.has_user_session());
                 drop(g);
                 if let Ok(msg) = query.load_message().await {
                     let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
@@ -1360,7 +1501,12 @@ impl SettingsStore {
                 let _ = query.answer().text(format!("{key} = {next}")).send().await;
                 let g = self.global.read().await;
                 let users = self.users.read().await;
-                let (text, markup) = Self::user_settings_menu(clicker, &g, users.get(&clicker));
+                let (text, markup) = Self::user_settings_menu(
+                    clicker,
+                    &g,
+                    users.get(&clicker),
+                    self.has_user_session(),
+                );
                 drop(users);
                 drop(g);
                 if let Ok(msg) = query.load_message().await {
@@ -1376,8 +1522,17 @@ impl SettingsStore {
                 )
                 .await;
                 let _ = query.answer().send().await;
+                let extra_hint = if key == "LEECH_SPLIT_SIZE" {
+                    let max = mltb_config::max_split_bytes(self.has_user_session());
+                    format!(
+                        " Accepts bytes or e.g. <code>500MB</code>, <code>1.5GB</code>, <code>2GB</code> (0 = auto {}).",
+                        mltb_downloader::common::format_bytes(max)
+                    )
+                } else {
+                    String::new()
+                };
                 let prompt = format!(
-                    "Send value for your <code>{key}</code> (60s timeout, send <code>-</code> to reset to default):"
+                    "Send value for your <code>{key}</code> (60s timeout, send <code>-</code> to reset to default):{extra_hint}"
                 );
                 let _ = query.answer().reply(html_message(&prompt)).await;
             }
@@ -1465,15 +1620,16 @@ impl SettingsStore {
             .join("\n")
             .replace("<code>", "")
             .replace("</code>", "");
-        let tmp = std::env::temp_dir().join(format!("mltb_users_{}.txt", std::process::id()));
-        if tokio::fs::write(&tmp, plain).await.is_ok() {
-            if let Ok(uploaded) = client.upload_file(&tmp).await {
-                let input = grammers_client::message::InputMessage::new()
-                    .text("Users list")
-                    .document(uploaded);
-                let _ = message.reply(input).await;
-            }
-            let _ = tokio::fs::remove_file(&tmp).await;
+        let bytes = plain.into_bytes();
+        let mut cursor = std::io::Cursor::new(&bytes);
+        if let Ok(uploaded) = client
+            .upload_stream(&mut cursor, bytes.len(), "users.txt".to_owned())
+            .await
+        {
+            let input = grammers_client::message::InputMessage::new()
+                .text("Users list")
+                .document(uploaded);
+            let _ = message.reply(input).await;
         }
     }
 }
@@ -1595,12 +1751,33 @@ mod tests {
         let user_doc = doc! { "LEECH_SPLIT_SIZE": (limit + 1) as i64 };
         assert_eq!(
             UserSettings::from_doc(&user_doc).leech_split_size,
-            Some(limit)
+            Some(limit + 1)
+        );
+        assert_eq!(
+            merge_transfer_settings_for(&global, Some(&UserSettings::from_doc(&user_doc)), false)
+                .leech_split_size,
+            limit
         );
         let user_zero_doc = doc! { "LEECH_SPLIT_SIZE": 0_i64 };
         assert_eq!(
             UserSettings::from_doc(&user_zero_doc).leech_split_size,
-            Some(limit)
+            Some(0)
+        );
+        // With USER_SESSION_STRING enabled, auto (0) resolves to 4000 MiB and raw custom > 2000 MiB works.
+        let user_max = mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES;
+        assert_eq!(
+            merge_transfer_settings_for(
+                &global,
+                Some(&UserSettings::from_doc(&user_zero_doc)),
+                true
+            )
+            .leech_split_size,
+            user_max
+        );
+        assert_eq!(
+            merge_transfer_settings_for(&global, Some(&UserSettings::from_doc(&user_doc)), true)
+                .leech_split_size,
+            limit + 1
         );
     }
 

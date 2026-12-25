@@ -324,12 +324,31 @@ impl TorrentEngine {
         F: Fn(TorrentProgress) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        self.download_checked(source, out_dir, cancelled, |_| Ok(()), on_progress)
+            .await
+    }
+
+    /// Download a torrent, invoking `on_size_check(file_sizes)` as soon as metadata is
+    /// available and deleting the torrent immediately if the check fails.
+    pub async fn download_checked<C, F, Fut>(
+        &self,
+        source: TorrentSource,
+        out_dir: &Path,
+        cancelled: Arc<AtomicBool>,
+        on_size_check: C,
+        on_progress: F,
+    ) -> Result<TorrentDownloadResult, BotError>
+    where
+        C: FnOnce(&[u64]) -> Result<(), BotError>,
+        F: Fn(TorrentProgress) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         if cancelled.load(Ordering::Relaxed) {
             return Err(BotError::Download("Stopped by User!".into()));
         }
         let allow_private = mltb_security::allow_private_urls_from_env();
-        let add = match source {
-            TorrentSource::Bytes(b) => AddTorrent::from_bytes(b),
+        let (add, start_paused) = match source {
+            TorrentSource::Bytes(b) => (AddTorrent::from_bytes(b), true),
             TorrentSource::Url(u) => {
                 let lower = u.trim().to_ascii_lowercase();
                 if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -340,10 +359,10 @@ impl TorrentEngine {
                         allow_private,
                     )
                     .await?;
-                    AddTorrent::from_bytes(bytes)
+                    (AddTorrent::from_bytes(bytes), true)
                 } else if lower.starts_with("magnet:") {
                     let filtered = filter_magnet_trackers(&u, allow_private).await?;
-                    AddTorrent::from_url(filtered)
+                    (AddTorrent::from_url(filtered), false)
                 } else {
                     return Err(BotError::Download(
                         "unsupported torrent source URL (use magnet:, http://, or https://)".into(),
@@ -360,6 +379,7 @@ impl TorrentEngine {
         let started = Instant::now();
         let session = self.get_session().await?;
         let opts = AddTorrentOptions {
+            paused: start_paused,
             overwrite: true,
             output_folder: Some(files_dir.to_string_lossy().into_owned()),
             ..AddTorrentOptions::default()
@@ -377,6 +397,22 @@ impl TorrentEngine {
         )
         .await?;
         let (tid, handle) = unwrap_added_torrent(add_resp)?;
+
+        let mut size_check = Some(on_size_check);
+        if let Ok(file_sizes) =
+            handle.with_metadata(|m| m.file_infos.iter().map(|f| f.len).collect::<Vec<u64>>())
+            && let Some(check) = size_check.take()
+            && let Err(err) = check(&file_sizes)
+        {
+            let _ = session.delete(TorrentIdOrHash::Id(tid), true).await;
+            return Err(err);
+        }
+        if start_paused && let Err(err) = session.unpause(&handle).await {
+            let _ = session.delete(TorrentIdOrHash::Id(tid), true).await;
+            return Err(BotError::Download(format!(
+                "failed to start torrent after pre-flight check: {err}"
+            )));
+        }
 
         let torrent_name = handle.name().unwrap_or_else(|| "torrent".to_owned());
         info!(tid, name = %torrent_name, "starting librqbit torrent download (shared session)");
@@ -398,6 +434,15 @@ impl TorrentEngine {
                     if cancelled.load(Ordering::Relaxed) {
                         let _ = session.delete(TorrentIdOrHash::Id(tid), true).await;
                         return Err(BotError::Download("Stopped by User!".into()));
+                    }
+                    if size_check.is_some()
+                        && let Ok(file_sizes) = handle
+                            .with_metadata(|m| m.file_infos.iter().map(|f| f.len).collect::<Vec<u64>>())
+                        && let Some(check) = size_check.take()
+                        && let Err(err) = check(&file_sizes)
+                    {
+                        let _ = session.delete(TorrentIdOrHash::Id(tid), true).await;
+                        return Err(err);
                     }
                     let stats = handle.stats();
                     if let Some(err) = stats.error {

@@ -158,6 +158,44 @@ impl MongoDatabase {
             .map_err(|e| self.redact("update_private_file failed", &e))?;
         Ok(())
     }
+
+    /// Persist the `/restart` marker message reference in MongoDB `settings.restart`.
+    pub async fn save_restart_marker(
+        &self,
+        dialog_id: i64,
+        auth_hash: i64,
+        msg_id: i32,
+    ) -> Result<(), BotError> {
+        let replacement = doc! {
+            "_id": self.bot_id(),
+            "dialog_id": dialog_id,
+            "auth_hash": auth_hash,
+            "msg_id": msg_id,
+        };
+        self.db()
+            .collection::<Document>("settings.restart")
+            .replace_one(doc! { "_id": self.bot_id() }, replacement)
+            .with_options(ReplaceOptions::builder().upsert(true).build())
+            .await
+            .map_err(|e| self.redact("save_restart_marker failed", &e))?;
+        Ok(())
+    }
+
+    /// Atomically load and remove the `/restart` marker from MongoDB `settings.restart`.
+    pub async fn take_restart_marker(&self) -> Result<Option<(i64, i64, i32)>, BotError> {
+        let doc = self
+            .db()
+            .collection::<Document>("settings.restart")
+            .find_one_and_delete(doc! { "_id": self.bot_id() })
+            .await
+            .map_err(|e| self.redact("take_restart_marker failed", &e))?;
+        Ok(doc.and_then(|d| {
+            let dialog_id = d.get_i64("dialog_id").ok()?;
+            let auth_hash = d.get_i64("auth_hash").ok()?;
+            let msg_id = d.get_i32("msg_id").ok()?;
+            Some((dialog_id, auth_hash, msg_id))
+        }))
+    }
 }
 
 #[cfg(test)]

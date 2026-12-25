@@ -89,19 +89,38 @@ pub async fn send_restart_and_incomplete_notifications(
     incomplete_notifier: bool,
     secrets: &[String],
 ) {
-    let marker = match tokio::fs::read_to_string(marker_path).await {
-        Ok(raw) => match parse_restart_marker(&raw) {
-            Some((dialog_id, auth_hash, msg_id)) => Some(RestartMarker {
+    let db_marker = if let Some(db_conn) = db {
+        match db_conn.take_restart_marker().await {
+            Ok(Some((dialog_id, auth_hash, msg_id))) => Some(RestartMarker {
                 dialog_id,
                 auth_hash,
                 msg_id,
             }),
-            None => {
-                warn!(path = %marker_path.display(), "invalid .restartmsg format");
+            Ok(None) => None,
+            Err(err) => {
+                warn!(error = %err, "failed to load restart marker from MongoDB");
                 None
             }
+        }
+    } else {
+        None
+    };
+    let marker = match db_marker {
+        Some(m) => Some(m),
+        None => match tokio::fs::read_to_string(marker_path).await {
+            Ok(raw) => match parse_restart_marker(&raw) {
+                Some((dialog_id, auth_hash, msg_id)) => Some(RestartMarker {
+                    dialog_id,
+                    auth_hash,
+                    msg_id,
+                }),
+                None => {
+                    warn!(path = %marker_path.display(), "invalid .restartmsg format");
+                    None
+                }
+            },
+            Err(_) => None,
         },
-        Err(_) => None,
     };
     let restart_chat_id = marker.map_or(0, |m| m.dialog_id);
     let mut marker_edited = false;
@@ -234,6 +253,7 @@ pub async fn handle_restart_callback(
     query: &CallbackQuery,
     parts: &[&str],
     access: &AccessStore,
+    db: Option<&MongoDatabase>,
     marker_path: &Path,
     restart_tx: &Arc<watch::Sender<bool>>,
     secrets: &[String],
@@ -276,9 +296,21 @@ pub async fn handle_restart_callback(
         && let Ok(Some(peer_ref)) = msg.peer_ref().await
         && let Some(dialog_id) = peer_ref.id.bot_api_dialog_id()
     {
-        let payload = format_restart_marker(dialog_id, peer_ref.auth.hash(), msg.id());
-        if let Err(err) = tokio::fs::write(marker_path, payload).await {
-            warn!(error = %err, "failed to write .restartmsg marker");
+        let mut saved_in_db = false;
+        if let Some(db_conn) = db {
+            match db_conn
+                .save_restart_marker(dialog_id, peer_ref.auth.hash(), msg.id())
+                .await
+            {
+                Ok(()) => saved_in_db = true,
+                Err(err) => warn!(error = %err, "failed to save restart marker in MongoDB"),
+            }
+        }
+        if !saved_in_db {
+            let payload = format_restart_marker(dialog_id, peer_ref.auth.hash(), msg.id());
+            if let Err(err) = tokio::fs::write(marker_path, payload).await {
+                warn!(error = %err, "failed to write .restartmsg marker");
+            }
         }
     }
 

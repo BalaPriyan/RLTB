@@ -24,16 +24,19 @@ use mltb_downloader::common::{
     format_bytes, is_ftp_url, is_magnet, is_sftp_url, is_torrent_url, validate_media_url,
 };
 use mltb_downloader::direct_links::resolve_direct_link;
-use mltb_downloader::ftp::{download_ftp, parse_ftp_url};
+use mltb_downloader::ftp::{download_ftp_checked, parse_ftp_url};
 use mltb_downloader::http::{
     DEFAULT_CONNECTIONS, DownloadMode, HttpDownloadConfig, HttpDownloader,
 };
-use mltb_downloader::sftp::{download_sftp, parse_sftp_url};
+use mltb_downloader::sftp::{download_sftp_checked, parse_sftp_url};
 use mltb_downloader::torrent::{TorrentEngine, TorrentSource};
 use mltb_scheduler::{TaskRecord, TaskStatus};
 use mltb_security::redact_error;
 use mltb_telegram::html_message;
-use mltb_uploader::telegram::{UploadOptions, is_dm_unreachable_error, upload_file_to_targets};
+use mltb_uploader::telegram::{
+    AlbumItem, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error, upload_file_to_targets,
+    upload_media_group_to_targets,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -42,8 +45,9 @@ use crate::help_ui;
 use crate::settings_store::SettingsStore;
 use crate::status_ui::StatusUi;
 use crate::transfer_opts::{
-    QueueLimits, apply_name_substitute, apply_prefix, dm_start_markup, ensure_dm_started,
-    is_extension_allowed, resolve_upload_targets, split_file_if_needed,
+    DiskTracker, QueueLimits, RESERVE_UNKNOWN_TASK_BYTES, apply_name_substitute, apply_prefix,
+    check_upload_capability, dm_start_markup, ensure_dm_started, is_extension_allowed,
+    peak_disk_bytes_for_files, resolve_upload_targets, split_file_if_needed_with_progress,
 };
 
 const DOWNLOAD_ROOT: &str = "downloads";
@@ -169,7 +173,7 @@ pub fn parse_leech_args(raw: &str) -> LeechArgs {
                 i += 2;
             }
             "-sp" if i + 1 < tokens.len() => {
-                if let Ok(n) = tokens[i + 1].parse::<u64>() {
+                if let Some(n) = mltb_config::environment::parse_size_bytes(tokens[i + 1]) {
                     out.split_size = Some(n);
                 }
                 i += 2;
@@ -327,6 +331,7 @@ pub struct LeechManager {
     status_ui: Arc<StatusUi>,
     settings_store: Arc<SettingsStore>,
     queues: QueueLimits,
+    disk_tracker: Arc<DiskTracker>,
     db: Option<Arc<MongoDatabase>>,
     known_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
     task_db_keys: RwLock<HashMap<u64, String>>,
@@ -336,11 +341,13 @@ pub struct LeechManager {
 impl LeechManager {
     /// Create a new `/leech` manager with a dedicated high-throughput HTTP client
     /// and a single shared `librqbit` torrent session.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         http: reqwest::Client,
         status_ui: Arc<StatusUi>,
         settings_store: Arc<SettingsStore>,
         queues: QueueLimits,
+        disk_tracker: Arc<DiskTracker>,
         db: Option<Arc<MongoDatabase>>,
         secrets: Arc<[String]>,
     ) -> Self {
@@ -354,6 +361,7 @@ impl LeechManager {
             status_ui,
             settings_store,
             queues,
+            disk_tracker,
             db,
             known_peers: RwLock::new(HashMap::new()),
             task_db_keys: RwLock::new(HashMap::new()),
@@ -629,18 +637,80 @@ impl LeechManager {
             return;
         };
 
-        // Pre-flight disk check: require at least 512 MiB free before starting downloads.
-        const MIN_FREE_BYTES: u64 = 512 * 1024 * 1024;
-        if let Some(free) = mltb_telemetry::SystemStats::quick_status().await.disk_free
-            && free < MIN_FREE_BYTES
-        {
-            let text = format!(
-                "❌ Insufficient disk space (<code>{}</code> free, need at least <code>512.00MB</code>).",
-                format_bytes(free)
-            );
-            let _ = message.reply(html_message(&text)).await;
+        let owner_uid_check = message.sender_id().and_then(|id| id.bot_api_dialog_id());
+        let (user_max, bot_max) = self.settings_store.task_limits().await;
+        if bot_max > 0 && self.status_ui.tasks.len().await >= bot_max {
+            let _ = message
+                .reply(html_message(&format!(
+                    "❌ Bot task limit reached (<code>{bot_max}</code> active tasks)."
+                )))
+                .await;
             return;
         }
+        if user_max > 0
+            && let Some(uid) = owner_uid_check
+            && self.status_ui.tasks.count_for_user(uid).await >= user_max
+        {
+            let _ = message
+                .reply(html_message(&format!(
+                    "❌ Your active task limit reached (<code>{user_max}</code>)."
+                )))
+                .await;
+            return;
+        }
+
+        // Resolve effective settings early so pre-flight checks know exact split limit BEFORE downloading.
+        let has_user_session = self.settings_store.has_user_session();
+        let mut effective = self
+            .settings_store
+            .effective_for_user(owner_uid_check)
+            .await;
+        if args.as_doc {
+            effective.as_document = true;
+        } else if args.as_med {
+            effective.as_document = false;
+        }
+        if let Some(sp) = args.split_size {
+            effective.leech_split_size =
+                mltb_config::resolve_leech_split_size_for(sp, has_user_session);
+        }
+        if args.split_ext_suffix {
+            effective.split_ext_suffix = true;
+        }
+        if let Some(ref ns) = args.name_sub {
+            effective.name_substitute = parse_name_substitutions(ns);
+        }
+
+        // Initial pre-flight disk check (re-checked with exact file size(s) right before body download).
+        let free_now = mltb_telemetry::SystemStats::quick_status().await.disk_free;
+        let initial_tg_size = tg_media.as_ref().and_then(|(_, m)| match m {
+            Media::Document(doc) => doc.size().and_then(|s| u64::try_from(s).ok()),
+            _ => None,
+        });
+        let initial_peak = initial_tg_size.map_or(RESERVE_UNKNOWN_TASK_BYTES, |sz| {
+            peak_disk_bytes_for_files(&[sz], effective.leech_split_size)
+        });
+        if let Some(sz) = initial_tg_size
+            && let Err(err) =
+                check_upload_capability(Some(&[sz]), effective.leech_split_size, has_user_session)
+        {
+            let _ = message.reply(html_message(&escape_html(&err))).await;
+            return;
+        }
+        let disk_guard = match self.disk_tracker.try_reserve(
+            free_now,
+            initial_tg_size.map_or(0, |sz| {
+                peak_disk_bytes_for_files(&[sz], effective.leech_split_size)
+            }),
+            initial_peak,
+        ) {
+            Ok(g) => Arc::new(std::sync::Mutex::new(g)),
+            Err(err) => {
+                let text = format!("❌ {}", escape_html(&err));
+                let _ = message.reply(html_message(&text)).await;
+                return;
+            }
+        };
 
         // Build per-task secret list (bot secrets + Basic Auth / FTP / SFTP passwords).
         let mut task_secrets: Vec<String> = self.secrets.iter().cloned().collect();
@@ -696,22 +766,6 @@ impl LeechManager {
         let force_up = Arc::clone(&task_rec.force_up);
         let force_up_notify = Arc::clone(&task_rec.force_up_notify);
         self.status_ui.tasks.register(task_rec).await;
-
-        let mut effective = self.settings_store.effective_for_user(owner_uid).await;
-        if args.as_doc {
-            effective.as_document = true;
-        } else if args.as_med {
-            effective.as_document = false;
-        }
-        if let Some(sp) = args.split_size {
-            effective.leech_split_size = mltb_config::resolve_leech_split_size(sp);
-        }
-        if args.split_ext_suffix {
-            effective.split_ext_suffix = true;
-        }
-        if let Some(ref ns) = args.name_sub {
-            effective.name_substitute = parse_name_substitutions(ns);
-        }
 
         let incomplete_notifier = self.settings_store.incomplete_notifier().await;
         let task_db_key = task_message_link_with_slot(chat_id, cmd_mid, bulk_slot);
@@ -808,13 +862,36 @@ impl LeechManager {
                         allow_private_urls: allow_private,
                         ..HttpDownloadConfig::default()
                     };
+                    let pre_free = mltb_telemetry::SystemStats::quick_status().await.disk_free;
+                    let pre_guard = Arc::clone(&disk_guard);
+                    let pre_split = effective.leech_split_size;
                     match self
                         .engine
-                        .download_to_dir(
+                        .download_to_dir_checked(
                             &resolved.url,
                             &out_dir,
                             &cfg,
                             Arc::clone(&cancelled),
+                            move |total_opt| {
+                                let sizes_buf;
+                                let sizes = match total_opt {
+                                    Some(sz) => {
+                                        sizes_buf = [sz];
+                                        Some(&sizes_buf[..])
+                                    }
+                                    None => None,
+                                };
+                                check_upload_capability(sizes, pre_split, has_user_session)
+                                    .map_err(mltb_core::BotError::Download)?;
+                                if let Some(sz) = total_opt {
+                                    let peak = peak_disk_bytes_for_files(&[sz], pre_split);
+                                    if let Ok(mut g) = pre_guard.lock() {
+                                        g.update_for_files(pre_free, peak)
+                                            .map_err(mltb_core::BotError::Download)?;
+                                    }
+                                }
+                                Ok(())
+                            },
                             move |p| {
                                 let tasks = Arc::clone(&prog_tasks);
                                 let ui = Arc::clone(&prog_ui);
@@ -873,24 +950,46 @@ impl LeechManager {
                     } else {
                         TorrentSource::Url(url_opt.unwrap_or_default())
                     };
+                    let pre_free = mltb_telemetry::SystemStats::quick_status().await.disk_free;
+                    let pre_guard = Arc::clone(&disk_guard);
+                    let pre_split = effective.leech_split_size;
                     match self
                         .torrent_engine
-                        .download(source, &out_dir, Arc::clone(&cancelled), move |p| {
-                            let tasks = Arc::clone(&prog_tasks);
-                            let ui = Arc::clone(&prog_ui);
-                            async move {
-                                tasks
-                                    .update_progress(
-                                        task_id,
-                                        p.downloaded,
-                                        p.total,
-                                        p.speed_bps,
-                                        p.eta_secs.map(|s| s as f64),
-                                    )
-                                    .await;
-                                ui.update_status(chat_id, false).await;
-                            }
-                        })
+                        .download_checked(
+                            source,
+                            &out_dir,
+                            Arc::clone(&cancelled),
+                            move |file_sizes| {
+                                check_upload_capability(
+                                    Some(file_sizes),
+                                    pre_split,
+                                    has_user_session,
+                                )
+                                .map_err(mltb_core::BotError::Download)?;
+                                let peak = peak_disk_bytes_for_files(file_sizes, pre_split);
+                                if let Ok(mut g) = pre_guard.lock() {
+                                    g.update_for_files(pre_free, peak)
+                                        .map_err(mltb_core::BotError::Download)?;
+                                }
+                                Ok(())
+                            },
+                            move |p| {
+                                let tasks = Arc::clone(&prog_tasks);
+                                let ui = Arc::clone(&prog_ui);
+                                async move {
+                                    tasks
+                                        .update_progress(
+                                            task_id,
+                                            p.downloaded,
+                                            p.total,
+                                            p.speed_bps,
+                                            p.eta_secs.map(|s| s as f64),
+                                        )
+                                        .await;
+                                    ui.update_status(chat_id, false).await;
+                                }
+                            },
+                        )
                         .await
                     {
                         Ok(d) => (d.name, "librqbit".to_owned(), d.files),
@@ -906,11 +1005,34 @@ impl LeechManager {
                 }
                 LeechBackend::Ftp => {
                     let url = url_opt.unwrap_or_default();
-                    match download_ftp(
+                    let pre_free = mltb_telemetry::SystemStats::quick_status().await.disk_free;
+                    let pre_guard = Arc::clone(&disk_guard);
+                    let pre_split = effective.leech_split_size;
+                    match download_ftp_checked(
                         &url,
                         &out_dir,
                         args.custom_name.as_deref(),
                         Arc::clone(&cancelled),
+                        move |total_opt| {
+                            let sizes_buf;
+                            let sizes = match total_opt {
+                                Some(sz) => {
+                                    sizes_buf = [sz];
+                                    Some(&sizes_buf[..])
+                                }
+                                None => None,
+                            };
+                            check_upload_capability(sizes, pre_split, has_user_session)
+                                .map_err(mltb_core::BotError::Download)?;
+                            if let Some(sz) = total_opt {
+                                let peak = peak_disk_bytes_for_files(&[sz], pre_split);
+                                if let Ok(mut g) = pre_guard.lock() {
+                                    g.update_for_files(pre_free, peak)
+                                        .map_err(mltb_core::BotError::Download)?;
+                                }
+                            }
+                            Ok(())
+                        },
                         move |p| {
                             let tasks = Arc::clone(&prog_tasks);
                             let ui = Arc::clone(&prog_ui);
@@ -943,11 +1065,34 @@ impl LeechManager {
                 }
                 LeechBackend::Sftp => {
                     let url = url_opt.unwrap_or_default();
-                    match download_sftp(
+                    let pre_free = mltb_telemetry::SystemStats::quick_status().await.disk_free;
+                    let pre_guard = Arc::clone(&disk_guard);
+                    let pre_split = effective.leech_split_size;
+                    match download_sftp_checked(
                         &url,
                         &out_dir,
                         args.custom_name.as_deref(),
                         Arc::clone(&cancelled),
+                        move |total_opt| {
+                            let sizes_buf;
+                            let sizes = match total_opt {
+                                Some(sz) => {
+                                    sizes_buf = [sz];
+                                    Some(&sizes_buf[..])
+                                }
+                                None => None,
+                            };
+                            check_upload_capability(sizes, pre_split, has_user_session)
+                                .map_err(mltb_core::BotError::Download)?;
+                            if let Some(sz) = total_opt {
+                                let peak = peak_disk_bytes_for_files(&[sz], pre_split);
+                                if let Ok(mut g) = pre_guard.lock() {
+                                    g.update_for_files(pre_free, peak)
+                                        .map_err(mltb_core::BotError::Download)?;
+                                }
+                            }
+                            Ok(())
+                        },
                         move |p| {
                             let tasks = Arc::clone(&prog_tasks);
                             let ui = Arc::clone(&prog_ui);
@@ -1105,18 +1250,53 @@ impl LeechManager {
             return;
         }
 
-        let mut upload_queue: Vec<PathBuf> = Vec::new();
+        let mut upload_queue: Vec<(PathBuf, bool)> = Vec::new();
         for fpath in &allowed_files {
-            match split_file_if_needed(
+            let needs_split = tokio::fs::metadata(fpath)
+                .await
+                .is_ok_and(|m| m.len() > effective.leech_split_size);
+            if needs_split {
+                self.status_ui
+                    .tasks
+                    .set_status(task_id, TaskStatus::Split, true)
+                    .await;
+                self.status_ui.tasks.set_tool(task_id, "rust-split").await;
+                self.status_ui.update_status(chat_id, true).await;
+            }
+            let sp_tasks = Arc::clone(&self.status_ui.tasks);
+            let sp_ui = Arc::clone(&self.status_ui);
+            let sp_start = Instant::now();
+            match split_file_if_needed_with_progress(
                 fpath,
                 &out_dir,
                 effective.leech_split_size,
                 effective.equal_splits,
                 effective.split_ext_suffix,
+                has_user_session,
+                &cancelled,
+                move |done, total| {
+                    let tasks = Arc::clone(&sp_tasks);
+                    let ui = Arc::clone(&sp_ui);
+                    async move {
+                        let speed = done as f64 / sp_start.elapsed().as_secs_f64().max(0.001);
+                        let eta = if speed > 1.0 && total > done {
+                            Some((total - done) as f64 / speed)
+                        } else {
+                            None
+                        };
+                        tasks
+                            .update_progress(task_id, done, Some(total), speed, eta)
+                            .await;
+                        ui.update_status(chat_id, false).await;
+                    }
+                },
             )
             .await
             {
-                Ok(parts) => upload_queue.extend(parts),
+                Ok(parts) => {
+                    let was_split = parts.len() > 1;
+                    upload_queue.extend(parts.into_iter().map(|p| (p, was_split)));
+                }
                 Err(err) => {
                     self.finish_error(
                         &message,
@@ -1197,86 +1377,181 @@ impl LeechManager {
         let mut dm_unreachable = false;
         let mut dm_copy_err: Option<String> = None;
         let _ = peer_ref;
-        for (idx, part_path) in upload_queue.iter().enumerate() {
-            let part_base = part_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "download.bin".to_owned());
-            let final_name = apply_prefix(
-                &apply_name_substitute(&part_base, &effective.name_substitute),
-                &effective.leech_filename_prefix,
-            );
-            let part_size = tokio::fs::metadata(part_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            let caption = if total_parts > 1 {
-                format!(
+        if total_parts > 1 && effective.media_group {
+            let mut album_items = Vec::with_capacity(total_parts);
+            for (idx, (part_path, was_split)) in upload_queue.iter().enumerate() {
+                let part_base = part_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "download.bin".to_owned());
+                let final_name = apply_prefix(
+                    &apply_name_substitute(&part_base, &effective.name_substitute),
+                    &effective.leech_filename_prefix,
+                );
+                let part_size = tokio::fs::metadata(part_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let caption = format!(
                     "{final_name} ({}/{total_parts})\nSize: {}",
                     idx + 1,
                     format_bytes(part_size)
+                );
+                album_items.push(AlbumItem {
+                    path: part_path.clone(),
+                    caption,
+                    file_name: Some(final_name),
+                    // Raw byte-split chunks must always upload as documents so Telegram never re-compresses them.
+                    as_document: effective.as_document || *was_split,
+                    max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                });
+            }
+            for chunk in album_items.chunks(MAX_ALBUM_ITEMS) {
+                let up_tasks = Arc::clone(&self.status_ui.tasks);
+                let up_ui = Arc::clone(&self.status_ui);
+                match upload_media_group_to_targets(
+                    &client,
+                    primary_peer,
+                    copy_peers,
+                    chunk,
+                    Arc::clone(&cancelled),
+                    Arc::clone(&task_secrets),
+                    move |p| {
+                        let tasks = Arc::clone(&up_tasks);
+                        let ui = Arc::clone(&up_ui);
+                        async move {
+                            tasks
+                                .update_progress(
+                                    task_id,
+                                    p.uploaded,
+                                    Some(p.total),
+                                    p.speed_bps,
+                                    p.eta_secs,
+                                )
+                                .await;
+                            ui.update_status(chat_id, false).await;
+                        }
+                    },
                 )
-            } else {
-                format!("{final_name}\nSize: {}", format_bytes(part_size))
-            };
-            let up_tasks = Arc::clone(&self.status_ui.tasks);
-            let up_ui = Arc::clone(&self.status_ui);
-            let opts = UploadOptions {
-                as_document: effective.as_document,
-                file_name: Some(final_name),
-            };
-            match upload_file_to_targets(
-                &client,
-                primary_peer,
-                copy_peers,
-                part_path,
-                &caption,
-                opts,
-                Arc::clone(&cancelled),
-                Arc::clone(&task_secrets),
-                move |p| {
-                    let tasks = Arc::clone(&up_tasks);
-                    let ui = Arc::clone(&up_ui);
-                    async move {
-                        tasks
-                            .update_progress(
-                                task_id,
-                                p.uploaded,
-                                Some(p.total),
-                                p.speed_bps,
-                                p.eta_secs,
-                            )
-                            .await;
-                        ui.update_status(chat_id, false).await;
+                .await
+                {
+                    Ok((n, copy_results)) => {
+                        uploaded_bytes = uploaded_bytes.saturating_add(n);
+                        // Reclaim disk immediately as each album batch finishes uploading.
+                        for item in chunk {
+                            let _ = tokio::fs::remove_file(&item.path).await;
+                        }
+                        if has_dump_target && let Some(Err(err)) = copy_results.first() {
+                            let clean = redact_error(err, &task_secrets);
+                            if is_dm_unreachable_error(&clean) {
+                                dm_unreachable = true;
+                                if let Some(uid) = owner_uid {
+                                    self.settings_store.mark_dm_unstarted(uid).await;
+                                }
+                            }
+                            warn!(error = %clean, "failed to copy uploaded album to user DM");
+                            dm_copy_err = Some(clean);
+                        }
                     }
-                },
-            )
-            .await
-            {
-                Ok((n, copy_results)) => {
-                    uploaded_bytes = uploaded_bytes.saturating_add(n);
-                    if has_dump_target && let Some(Err(err)) = copy_results.first() {
-                        let clean = redact_error(err, &task_secrets);
-                        if is_dm_unreachable_error(&clean) {
+                    Err(err) => {
+                        let clean = redact_error(&err, &task_secrets);
+                        if !has_dump_target && is_dm_unreachable_error(&clean) {
                             dm_unreachable = true;
                             if let Some(uid) = owner_uid {
                                 self.settings_store.mark_dm_unstarted(uid).await;
                             }
                         }
-                        warn!(error = %clean, "failed to copy uploaded file to user DM");
-                        dm_copy_err = Some(clean);
+                        upload_err = Some(clean);
+                        break;
                     }
                 }
-                Err(err) => {
-                    let clean = redact_error(&err, &task_secrets);
-                    if !has_dump_target && is_dm_unreachable_error(&clean) {
-                        dm_unreachable = true;
-                        if let Some(uid) = owner_uid {
-                            self.settings_store.mark_dm_unstarted(uid).await;
+            }
+        } else {
+            for (idx, (part_path, was_split)) in upload_queue.iter().enumerate() {
+                let part_base = part_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "download.bin".to_owned());
+                let final_name = apply_prefix(
+                    &apply_name_substitute(&part_base, &effective.name_substitute),
+                    &effective.leech_filename_prefix,
+                );
+                let part_size = tokio::fs::metadata(part_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let caption = if total_parts > 1 {
+                    format!(
+                        "{final_name} ({}/{total_parts})\nSize: {}",
+                        idx + 1,
+                        format_bytes(part_size)
+                    )
+                } else {
+                    format!("{final_name}\nSize: {}", format_bytes(part_size))
+                };
+                let up_tasks = Arc::clone(&self.status_ui.tasks);
+                let up_ui = Arc::clone(&self.status_ui);
+                let opts = UploadOptions {
+                    // Raw byte-split chunks must always upload as documents so Telegram never re-compresses them.
+                    as_document: effective.as_document || *was_split,
+                    file_name: Some(final_name),
+                    max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                };
+                match upload_file_to_targets(
+                    &client,
+                    primary_peer,
+                    copy_peers,
+                    part_path,
+                    &caption,
+                    opts,
+                    Arc::clone(&cancelled),
+                    Arc::clone(&task_secrets),
+                    move |p| {
+                        let tasks = Arc::clone(&up_tasks);
+                        let ui = Arc::clone(&up_ui);
+                        async move {
+                            tasks
+                                .update_progress(
+                                    task_id,
+                                    p.uploaded,
+                                    Some(p.total),
+                                    p.speed_bps,
+                                    p.eta_secs,
+                                )
+                                .await;
+                            ui.update_status(chat_id, false).await;
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok((n, copy_results)) => {
+                        uploaded_bytes = uploaded_bytes.saturating_add(n);
+                        // Reclaim disk immediately as each split part finishes uploading (vital for 200 GB+).
+                        let _ = tokio::fs::remove_file(part_path).await;
+                        if has_dump_target && let Some(Err(err)) = copy_results.first() {
+                            let clean = redact_error(err, &task_secrets);
+                            if is_dm_unreachable_error(&clean) {
+                                dm_unreachable = true;
+                                if let Some(uid) = owner_uid {
+                                    self.settings_store.mark_dm_unstarted(uid).await;
+                                }
+                            }
+                            warn!(error = %clean, "failed to copy uploaded file to user DM");
+                            dm_copy_err = Some(clean);
                         }
                     }
-                    upload_err = Some(clean);
-                    break;
+                    Err(err) => {
+                        let clean = redact_error(&err, &task_secrets);
+                        if !has_dump_target && is_dm_unreachable_error(&clean) {
+                            dm_unreachable = true;
+                            if let Some(uid) = owner_uid {
+                                self.settings_store.mark_dm_unstarted(uid).await;
+                            }
+                        }
+                        upload_err = Some(clean);
+                        break;
+                    }
                 }
             }
         }
@@ -1424,6 +1699,19 @@ mod tests {
         let b = parse_leech_args("-b 2:4");
         assert!(b.is_bulk);
         assert_eq!((b.bulk_start, b.bulk_end), (2, 4));
+
+        assert_eq!(
+            parse_leech_args("https://example.com/big.mkv -sp 2GB").split_size,
+            Some(2 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_leech_args("https://example.com/big.mkv -sp 1900MB").split_size,
+            Some(1900 * 1024 * 1024)
+        );
+        assert_eq!(
+            parse_leech_args("https://example.com/big.mkv -sp 0").split_size,
+            Some(0)
+        );
     }
 
     #[test]

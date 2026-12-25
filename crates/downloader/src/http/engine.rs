@@ -102,6 +102,27 @@ impl HttpDownloader {
         F: Fn(HttpProgress) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        self.download_to_dir_checked(url, out_dir, cfg, cancelled, |_| Ok(()), on_progress)
+            .await
+    }
+
+    /// Download `url` into `out_dir`, invoking `on_size_check(probe.total_size)` right after
+    /// probing (and redirect SSRF verification) **before** creating staging files or fetching the body.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_to_dir_checked<C, F, Fut>(
+        &self,
+        url: &str,
+        out_dir: &Path,
+        cfg: &HttpDownloadConfig,
+        cancelled: Arc<AtomicBool>,
+        on_size_check: C,
+        on_progress: F,
+    ) -> Result<HttpDownloadResult, BotError>
+    where
+        C: FnOnce(Option<u64>) -> Result<(), BotError>,
+        F: Fn(HttpProgress) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let validated = validate_media_url(url)?.to_owned();
         mltb_security::ensure_public_url(&validated, 80, cfg.allow_private_urls)
             .await
@@ -128,6 +149,9 @@ impl HttpDownloader {
                 "file size ({total} bytes) exceeds limit ({max} bytes)"
             )));
         }
+
+        // Caller pre-flight check (upload capability + disk space) before touching disk or body.
+        on_size_check(probe.total_size)?;
 
         let target = out_dir.join(&probe.suggested_name);
         if target.exists()

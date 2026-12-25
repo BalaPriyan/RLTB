@@ -79,6 +79,40 @@ pub fn parse_extensions(raw: &str) -> HashSet<String> {
         .collect()
 }
 
+/// Parse a byte size string supporting raw integers or binary suffixes
+/// (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`).
+#[must_use]
+pub fn parse_size_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(n);
+    }
+    let split_idx = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num_str, unit_str) = s.split_at(split_idx);
+    let num = num_str.trim().parse::<f64>().ok()?;
+    if !num.is_finite() || num < 0.0 {
+        return None;
+    }
+    let mult: f64 = match unit_str.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" | "kib" => 1024.0,
+        "m" | "mb" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    let val = num * mult;
+    if !val.is_finite() || val < 0.0 || val > u64::MAX as f64 {
+        return None;
+    }
+    Some(val.round() as u64)
+}
+
 /// Parse pipe-separated `NAME_SUBSTITUTE` rules: `find/replace` or `find/replace/s`.
 #[must_use]
 pub fn parse_name_substitutions(raw: &str) -> Vec<NameSubRule> {
@@ -138,5 +172,19 @@ mod tests {
         assert_eq!(rules[1].replace, "leech");
         assert!(!rules[1].case_sensitive);
         assert_eq!(rules[2].replace, "");
+    }
+
+    #[test]
+    fn parses_human_and_raw_size_strings() {
+        assert_eq!(parse_size_bytes("0"), Some(0));
+        assert_eq!(parse_size_bytes("2097152000"), Some(2_097_152_000));
+        assert_eq!(parse_size_bytes("500MB"), Some(500 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("1.5gb"), Some(1_610_612_736));
+        assert_eq!(parse_size_bytes("2GiB"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("4G"), Some(4 * 1024 * 1024 * 1024));
+        assert_eq!(parse_size_bytes("1024k"), Some(1024 * 1024));
+        assert_eq!(parse_size_bytes(""), None);
+        assert_eq!(parse_size_bytes("-5"), None);
+        assert_eq!(parse_size_bytes("5XB"), None);
     }
 }

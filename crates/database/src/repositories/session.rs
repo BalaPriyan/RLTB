@@ -46,20 +46,51 @@ impl MongoDatabase {
         Ok(())
     }
 
-    /// Upsert multiple session documents inside `sessions.<bot_id>` sequentially.
+    /// Upsert multiple session documents concurrently (bounded at 16 in flight;
+    /// compatible with MongoDB < 8.0 where server-side `bulk_write` is unavailable).
     pub async fn session_upsert_many(
         &self,
         entries: Vec<(String, Document)>,
     ) -> Result<(), BotError> {
+        use futures_util::StreamExt;
+        if entries.is_empty() {
+            return Ok(());
+        }
         let coll = self.session_collection();
         let opts = UpdateOptions::builder().upsert(true).build();
-        for (id, mut doc) in entries {
-            doc.insert("_id", id.as_str());
-            coll.update_one(doc! { "_id": id.as_str() }, doc! { "$set": doc })
-                .with_options(opts.clone())
-                .await
-                .map_err(|e| self.redact("session_upsert_many failed", &e))?;
+        let mut results = futures_util::stream::iter(entries.into_iter().map(|(id, mut doc)| {
+            let coll = coll.clone();
+            let opts = opts.clone();
+            async move {
+                doc.insert("_id", id.as_str());
+                coll.update_one(doc! { "_id": id.as_str() }, doc! { "$set": doc })
+                    .with_options(opts)
+                    .await
+            }
+        }))
+        .buffer_unordered(16);
+        while let Some(res) = results.next().await {
+            res.map_err(|e| self.redact("session_upsert_many failed", &e))?;
         }
+        Ok(())
+    }
+
+    /// Delete any stale `ch:*` documents whose `_id` is not listed in `active_ids`.
+    pub async fn session_prune_channels(&self, active_ids: &[String]) -> Result<(), BotError> {
+        let filter = if active_ids.is_empty() {
+            doc! { "_id": { "$regex": "^ch:" } }
+        } else {
+            doc! {
+                "_id": {
+                    "$regex": "^ch:",
+                    "$nin": active_ids,
+                }
+            }
+        };
+        self.session_collection()
+            .delete_many(filter)
+            .await
+            .map_err(|e| self.redact("session_prune_channels failed", &e))?;
         Ok(())
     }
 }

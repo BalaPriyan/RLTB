@@ -32,7 +32,7 @@ use crate::settings_store::{
     RuntimeSettings, SettingsStore, format_name_sub_rules, join_sorted_extensions,
 };
 use crate::status_ui::StatusUi;
-use crate::transfer_opts::QueueLimits;
+use crate::transfer_opts::{DiskTracker, QueueLimits};
 use crate::ytdl::YtdlManager;
 
 /// Initialized runtime dependencies ready for the update loop.
@@ -114,7 +114,7 @@ fn apply_db_config_overrides(config: &mut Config, doc: &mltb_database::bson::Doc
     if let Ok(v) = doc.get_i64("LEECH_SPLIT_SIZE")
         && let Ok(n) = u64::try_from(v)
     {
-        config.leech_split_size = mltb_config::resolve_leech_split_size(n);
+        config.leech_split_size = n;
     }
     if let Ok(v) = doc.get_bool("EQUAL_SPLITS") {
         config.equal_splits = v;
@@ -219,11 +219,20 @@ async fn sync_settings_with_db(db: &MongoDatabase, config: &mut Config) {
 /// Load configuration, connect `SenderPool`, sign in if needed, and build runtime services.
 pub async fn initialize() -> Result<Bootstrapped, BotError> {
     let mut config = Config::from_env()?;
-    let secrets: Arc<[String]> = Arc::from([
+    let has_user_session = config.has_user_session();
+    let mut secret_list = vec![
         config.bot_token.clone(),
         config.telegram_hash.clone(),
         config.database_url.clone(),
-    ]);
+    ];
+    if has_user_session {
+        secret_list.push(config.user_session_string.clone());
+        warn!(
+            default_split_bytes = mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES,
+            "USER_SESSION_STRING is set (default split 4000 MiB), but user-session MTProto upload transport is not implemented yet; bot uploads cap at 2000 MiB (2097152000 bytes)."
+        );
+    }
+    let secrets: Arc<[String]> = Arc::from(secret_list);
 
     let db_bot_id = bot_id_from_token(&config.bot_token);
     let db = Arc::new(
@@ -336,6 +345,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         Arc::clone(&secrets),
     ));
     settings_store.set_bot_username(bot_username).await;
+    settings_store.set_has_user_session(has_user_session);
     settings_store.set_session(session).await;
     settings_store.load_users_from_db().await;
     let rss = Arc::new(RssManager::new(
@@ -346,12 +356,18 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
     ));
     rss.load_from_db().await;
     let queues = QueueLimits::new(config.queue_all, config.queue_download, config.queue_upload);
+    let disk_tracker = Arc::new(DiskTracker::new());
+    settings_store.set_queues(queues.clone()).await;
+    settings_store
+        .set_task_limits(config.user_max_tasks, config.bot_max_tasks)
+        .await;
     let download_http = create_download_http_client()?;
     let leech = Arc::new(LeechManager::new(
         download_http,
         Arc::clone(&status_ui),
         Arc::clone(&settings_store),
         queues.clone(),
+        Arc::clone(&disk_tracker),
         db.clone(),
         Arc::clone(&secrets),
     ));
@@ -360,6 +376,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         Arc::clone(&status_ui),
         Arc::clone(&settings_store),
         queues,
+        disk_tracker,
         db.clone(),
         Arc::clone(&secrets),
     ));
@@ -433,6 +450,7 @@ mod tests {
             telegram_api: 123,
             telegram_hash: "super_secret_hash".into(),
             bot_token: "7480227009:super_secret_token".into(),
+            user_session_string: String::new(),
             session_file: "bot.session".into(),
             access: mltb_security::AccessPolicy::default(),
             cmd_suffix: String::new(),
@@ -451,6 +469,8 @@ mod tests {
             queue_all: 0,
             queue_download: 0,
             queue_upload: 0,
+            user_max_tasks: 0,
+            bot_max_tasks: 0,
             database_url: "mongodb+srv://secret_uri".into(),
             database_name: "mltb".into(),
             incomplete_task_notifier: false,

@@ -113,6 +113,25 @@ impl TaskManager {
         self.tasks.write().await.remove(&id)
     }
 
+    /// Return `true` if any active task originated in `chat_id`.
+    pub async fn has_tasks_in_chat(&self, chat_id: i64) -> bool {
+        self.tasks
+            .read()
+            .await
+            .values()
+            .any(|t| t.chat_id == chat_id)
+    }
+
+    /// Count active tasks owned by `user_id`.
+    pub async fn count_for_user(&self, user_id: i64) -> usize {
+        self.tasks
+            .read()
+            .await
+            .values()
+            .filter(|t| t.user_id == Some(user_id))
+            .count()
+    }
+
     /// Total number of active tasks.
     pub async fn len(&self) -> usize {
         self.tasks.read().await.len()
@@ -402,5 +421,18 @@ mod tests {
         assert_eq!(cancelled.len(), 2);
         assert!(mgr.get_by_id(1).await.unwrap().is_cancelled());
         assert!(mgr.get_by_id(2).await.unwrap().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn counts_tasks_per_user_and_chat() {
+        let mgr = TaskManager::new();
+        mgr.register(sample(1, 10, -100, "g0001", 1, TaskStatus::Download, 10.0))
+            .await;
+        mgr.register(sample(2, 11, -100, "g0002", 1, TaskStatus::Upload, 10.0))
+            .await;
+        assert!(mgr.has_tasks_in_chat(-100).await);
+        assert!(!mgr.has_tasks_in_chat(-200).await);
+        assert_eq!(mgr.count_for_user(1).await, 2);
+        assert_eq!(mgr.count_for_user(2).await, 0);
     }
 }

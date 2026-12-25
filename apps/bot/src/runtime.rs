@@ -53,7 +53,8 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
     let (restart_tx, mut restart_rx) = watch::channel(false);
     let restart_tx = Arc::new(restart_tx);
 
-    Arc::clone(&rss).spawn_monitor(client.clone());
+    let (rss_stop_tx, rss_stop_rx) = watch::channel(false);
+    let rss_task = Arc::clone(&rss).spawn_monitor(client.clone(), rss_stop_rx);
 
     let mut updates = client
         .stream_updates(updates, UpdatesConfiguration { catch_up: false })
@@ -430,6 +431,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                         let access_store = Arc::clone(&access_store);
                         let settings_store = Arc::clone(&settings_store);
                         let rss = Arc::clone(&rss);
+                        let db = db.clone();
                         let restart_marker = Arc::clone(&restart_marker);
                         let restart_tx = Arc::clone(&restart_tx);
                         let log_file = Arc::clone(&log_file);
@@ -481,6 +483,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                         &query,
                                         &refs,
                                         &access_store,
+                                        db.as_deref(),
                                         &restart_marker,
                                         &restart_tx,
                                         &secrets,
@@ -572,6 +575,9 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
             }
         }
     }
+
+    let _ = rss_stop_tx.send(true);
+    let _ = rss_task.await;
 
     let aborted =
         shutdown::drain_join_set(&mut handler_tasks, shutdown::SHUTDOWN_DRAIN_TIMEOUT).await;

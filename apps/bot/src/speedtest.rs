@@ -231,13 +231,28 @@ async fn run_download_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f
                     break;
                 }
                 match tokio::time::timeout(remaining, c.get(&u).send()).await {
-                    Ok(Ok(resp)) if resp.status().is_success() => {
-                        if let Ok(Ok(body)) = tokio::time::timeout(remaining, resp.bytes()).await {
-                            got = got.saturating_add(body.len() as u64);
-                            if got >= 32 * 1024 * 1024 {
+                    Ok(Ok(mut resp)) if resp.status().is_success() => {
+                        let mut stream_ok = true;
+                        while Instant::now() < deadline {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
                                 break;
                             }
-                        } else {
+                            match tokio::time::timeout(rem, resp.chunk()).await {
+                                Ok(Ok(Some(chunk))) => {
+                                    got = got.saturating_add(chunk.len() as u64);
+                                    if got >= 32 * 1024 * 1024 {
+                                        break;
+                                    }
+                                }
+                                Ok(Ok(None)) => break,
+                                _ => {
+                                    stream_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !stream_ok || got >= 32 * 1024 * 1024 {
                             break;
                         }
                     }
@@ -258,6 +273,9 @@ async fn run_download_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f
     (total_bytes, total_bytes as f64 / elapsed)
 }
 
+/// Static zero-copy upload payload buffer (1 MiB) shared across all POST streams.
+static UPLOAD_BUF: [u8; UPLOAD_CHUNK_BYTES] = [b'0'; UPLOAD_CHUNK_BYTES];
+
 async fn run_upload_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f64) {
     let start = Instant::now();
     let deadline = Instant::now() + PHASE_BUDGET;
@@ -268,14 +286,13 @@ async fn run_upload_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f64
         let c = http.clone();
         let u = upload_url.to_owned();
         set.spawn(async move {
-            let payload = vec![b'0'; UPLOAD_CHUNK_BYTES];
             let mut sent = 0u64;
             while Instant::now() < deadline {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
                 }
-                let body = payload.clone();
+                let body = reqwest::Body::from(&UPLOAD_BUF[..]);
                 match tokio::time::timeout(remaining, c.post(&u).body(body).send()).await {
                     Ok(Ok(resp)) if resp.status().is_success() => {
                         sent = sent.saturating_add(UPLOAD_CHUNK_BYTES as u64);

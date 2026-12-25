@@ -43,6 +43,7 @@ mod tests {
             telegram_api: 12345,
             telegram_hash: "hash".into(),
             bot_token: "token".into(),
+            user_session_string: String::new(),
             session_file: DEFAULT_SESSION_FILE.into(),
             access: AccessPolicy {
                 owner_id: 99,
@@ -64,6 +65,8 @@ mod tests {
             queue_all: 0,
             queue_download: 0,
             queue_upload: 0,
+            user_max_tasks: 0,
+            bot_max_tasks: 0,
             database_url: "mongodb://localhost:27017".into(),
             database_name: "mltb".into(),
             incomplete_task_notifier: false,

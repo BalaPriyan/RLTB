@@ -51,6 +51,32 @@ where
     F: Fn(FtpProgress) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    download_ftp_checked(
+        url,
+        out_dir,
+        custom_name,
+        cancelled,
+        |_| Ok(()),
+        on_progress,
+    )
+    .await
+}
+
+/// Download an `ftp://` or `ftps://` URL, invoking `on_size_check(remote_size)` after `SIZE`
+/// and **before** issuing `RETR` or creating the local output file.
+pub async fn download_ftp_checked<C, F, Fut>(
+    url: &str,
+    out_dir: &Path,
+    custom_name: Option<&str>,
+    cancelled: Arc<AtomicBool>,
+    on_size_check: C,
+    on_progress: F,
+) -> Result<FtpDownloadResult, BotError>
+where
+    C: FnOnce(Option<u64>) -> Result<(), BotError>,
+    F: Fn(FtpProgress) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let target = parse_ftp_url(url)?;
     let addrs = mltb_security::resolve_public_host_port(
         &target.host,
@@ -84,10 +110,28 @@ where
             .into_secure(connector, &target.host)
             .await
             .map_err(|e| BotError::Download(format!("FTPS TLS upgrade failed: {e}")))?;
-        run_transfer(&mut ftp, &target, &dest, started, cancelled, on_progress).await?
+        run_transfer(
+            &mut ftp,
+            &target,
+            &dest,
+            started,
+            cancelled,
+            on_size_check,
+            on_progress,
+        )
+        .await?
     } else {
         let mut ftp = connect_ftp_addrs(&addrs).await?;
-        run_transfer(&mut ftp, &target, &dest, started, cancelled, on_progress).await?
+        run_transfer(
+            &mut ftp,
+            &target,
+            &dest,
+            started,
+            cancelled,
+            on_size_check,
+            on_progress,
+        )
+        .await?
     };
 
     Ok(FtpDownloadResult {
@@ -128,16 +172,18 @@ async fn connect_ftps_addrs(
     }))
 }
 
-async fn run_transfer<T, F, Fut>(
+async fn run_transfer<T, C, F, Fut>(
     ftp: &mut ImplAsyncFtpStream<T>,
     target: &FtpTarget,
     dest: &Path,
     started: Instant,
     cancelled: Arc<AtomicBool>,
+    on_size_check: C,
     on_progress: F,
 ) -> Result<u64, BotError>
 where
     T: TokioTlsStream + Send + Unpin + 'static,
+    C: FnOnce(Option<u64>) -> Result<(), BotError>,
     F: Fn(FtpProgress) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
@@ -154,6 +200,10 @@ where
         .map_err(|e| BotError::Download(format!("FTP binary mode failed: {e}")))?;
 
     let total = ftp.size(&target.remote_path).await.ok().map(|s| s as u64);
+    if let Err(err) = on_size_check(total) {
+        let _ = ftp.quit().await;
+        return Err(err);
+    }
     let mut reader = ftp
         .retr_as_stream(&target.remote_path)
         .await
@@ -347,6 +397,7 @@ mod tests {
             &dest,
             Instant::now(),
             Arc::new(AtomicBool::new(false)),
+            |_| Ok(()),
             |_| async {},
         )
         .await

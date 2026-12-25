@@ -24,7 +24,10 @@ use mltb_macros::format_duration_compact;
 use mltb_scheduler::{TaskRecord, TaskStatus};
 use mltb_security::redact_error;
 use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
-use mltb_uploader::telegram::{UploadOptions, is_dm_unreachable_error, upload_file_to_targets};
+use mltb_uploader::telegram::{
+    AlbumItem, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error, upload_file_to_targets,
+    upload_media_group_to_targets,
+};
 use rdlp::Extracted;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::time::timeout;
@@ -33,8 +36,9 @@ use tracing::{info, warn};
 use crate::help_ui;
 use crate::settings_store::SettingsStore;
 use crate::transfer_opts::{
-    QueueLimits, apply_name_substitute, apply_prefix, dm_start_markup, ensure_dm_started,
-    is_extension_allowed, resolve_upload_targets, split_file_if_needed,
+    DiskTracker, QueueLimits, RESERVE_UNKNOWN_TASK_BYTES, apply_name_substitute, apply_prefix,
+    check_upload_capability, dm_start_markup, ensure_dm_started, is_extension_allowed,
+    peak_disk_bytes_for_files, resolve_upload_targets, split_file_if_needed_with_progress,
 };
 
 /// Maximum number of concurrent cached format-selection menus.
@@ -78,12 +82,17 @@ impl YtdlSession {
     }
 }
 
+/// Maximum concurrent OS `rdlp` extraction/download worker threads.
+const MAX_RDLP_THREADS: usize = 4;
+
 /// Shared manager for `rdlp`, Python-parity `YtSelection` sub-menus, and transfers.
 pub struct YtdlManager {
     rdlp: rdlp::Client,
+    rdlp_permits: Arc<tokio::sync::Semaphore>,
     status_ui: Arc<crate::status_ui::StatusUi>,
     settings_store: Arc<SettingsStore>,
     queues: QueueLimits,
+    disk_tracker: Arc<DiskTracker>,
     db: Option<Arc<MongoDatabase>>,
     known_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
     sessions: Mutex<HashMap<String, YtdlSession>>,
@@ -99,14 +108,17 @@ impl YtdlManager {
         status_ui: Arc<crate::status_ui::StatusUi>,
         settings_store: Arc<SettingsStore>,
         queues: QueueLimits,
+        disk_tracker: Arc<DiskTracker>,
         db: Option<Arc<MongoDatabase>>,
         secrets: Arc<[String]>,
     ) -> Self {
         Self {
             rdlp,
+            rdlp_permits: Arc::new(tokio::sync::Semaphore::new(MAX_RDLP_THREADS)),
             status_ui,
             settings_store,
             queues,
+            disk_tracker,
             db,
             known_peers: RwLock::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
@@ -655,6 +667,95 @@ impl YtdlManager {
             },
         };
 
+        let (user_max, bot_max) = self.settings_store.task_limits().await;
+        if bot_max > 0 && self.status_ui.tasks.len().await >= bot_max {
+            let _ = cmd_msg
+                .reply(html_message(&format!(
+                    "❌ Bot task limit reached (<code>{bot_max}</code> active tasks)."
+                )))
+                .await;
+            return;
+        }
+        if user_max > 0
+            && let Some(uid) = session.owner_user_id
+            && self.status_ui.tasks.count_for_user(uid).await >= user_max
+        {
+            let _ = cmd_msg
+                .reply(html_message(&format!(
+                    "❌ Your active task limit reached (<code>{user_max}</code>)."
+                )))
+                .await;
+            return;
+        }
+
+        let has_user_session = self.settings_store.has_user_session();
+        let effective_settings = self
+            .settings_store
+            .effective_for_user(session.owner_user_id)
+            .await;
+
+        // Pre-flight upload capability + disk check BEFORE spawning rdlp download.
+        let est_size = estimate_selected_format_size(&info, &qual);
+        if let Err(err) = check_upload_capability(
+            est_size.as_ref().map(std::slice::from_ref),
+            effective_settings.leech_split_size,
+            has_user_session,
+        ) {
+            let _ = cmd_msg.reply(html_message(&escape_html(&err))).await;
+            return;
+        }
+        let free_now = mltb_telemetry::SystemStats::quick_status().await.disk_free;
+        let peak = est_size.map_or(0, |sz| {
+            peak_disk_bytes_for_files(&[sz], effective_settings.leech_split_size)
+        });
+        let reserve = if peak > 0 {
+            peak
+        } else {
+            RESERVE_UNKNOWN_TASK_BYTES
+        };
+        let _disk_guard = match self.disk_tracker.try_reserve(free_now, peak, reserve) {
+            Ok(g) => g,
+            Err(err) => {
+                let text = format!("❌ {}", escape_html(&err));
+                let _ = cmd_msg.reply(html_message(&text)).await;
+                return;
+            }
+        };
+
+        let has_user_session = self.settings_store.has_user_session();
+        let effective_settings = self
+            .settings_store
+            .effective_for_user(session.owner_user_id)
+            .await;
+
+        // Pre-flight upload capability + disk check BEFORE spawning rdlp download.
+        let est_size = estimate_selected_format_size(&info, &qual);
+        if let Err(err) = check_upload_capability(
+            est_size.as_ref().map(std::slice::from_ref),
+            effective_settings.leech_split_size,
+            has_user_session,
+        ) {
+            let _ = cmd_msg.reply(html_message(&escape_html(&err))).await;
+            return;
+        }
+        let free_now = mltb_telemetry::SystemStats::quick_status().await.disk_free;
+        let peak = est_size.map_or(0, |sz| {
+            peak_disk_bytes_for_files(&[sz], effective_settings.leech_split_size)
+        });
+        let reserve = if peak > 0 {
+            peak
+        } else {
+            RESERVE_UNKNOWN_TASK_BYTES
+        };
+        let _disk_guard = match self.disk_tracker.try_reserve(free_now, peak, reserve) {
+            Ok(g) => g,
+            Err(err) => {
+                let text = format!("❌ {}", escape_html(&err));
+                let _ = cmd_msg.reply(html_message(&text)).await;
+                return;
+            }
+        };
+
         let (task_id, gid) = self.status_ui.tasks.next_task_id();
         let cancelled = Arc::new(AtomicBool::new(false));
         let title = session.grouped.title.clone();
@@ -686,10 +787,6 @@ impl YtdlManager {
 
         self.status_ui.tasks.register(task_rec).await;
 
-        let effective_settings = self
-            .settings_store
-            .effective_for_user(session.owner_user_id)
-            .await;
         let incomplete_notifier = self.settings_store.incomplete_notifier().await;
         let task_db_key = task_message_link(chat_id, mid);
         if incomplete_notifier
@@ -733,10 +830,18 @@ impl YtdlManager {
         let status_ui_dl = Arc::clone(&self.status_ui);
         let cb_cancelled = Arc::clone(&cancelled);
         let rt_handle = tokio::runtime::Handle::current();
+        let cb_start = Instant::now();
+        let last_emit_ms = Arc::new(AtomicU64::new(0));
         let cb = mltb_downloader::rdlp::progress_callback(move |p| {
             if cb_cancelled.load(Ordering::Relaxed) {
                 return;
             }
+            let now_ms = cb_start.elapsed().as_millis() as u64;
+            let prev = last_emit_ms.load(Ordering::Relaxed);
+            if prev > 0 && now_ms.saturating_sub(prev) < 500 {
+                return;
+            }
+            last_emit_ms.store(now_ms, Ordering::Relaxed);
             let tasks = Arc::clone(&tasks_ref);
             let status_ui = Arc::clone(&status_ui_dl);
             let done = p.downloaded;
@@ -750,6 +855,28 @@ impl YtdlManager {
                 status_ui.update_status(chat_id, false).await;
             });
         });
+
+        let _rdlp_permit = match tokio::select! {
+            p = Arc::clone(&self.rdlp_permits).acquire_owned() => {
+                p.map_err(|_| BotError::Download("rdlp worker semaphore closed".into()))
+            }
+            () = async {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+                loop {
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    tick.tick().await;
+                }
+            } => Err(BotError::Download(tpl.get("ytdl.stopped_by_user").to_owned())),
+        } {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
+                    .await;
+                return;
+            }
+        };
 
         info!(gid = %gid, qual = %qual, title = %title, "starting rdlp download");
         let (dl_tx, dl_rx) = tokio::sync::oneshot::channel();
@@ -861,12 +988,44 @@ impl YtdlManager {
             &apply_name_substitute(&title, &effective_settings.name_substitute),
             &effective_settings.leech_filename_prefix,
         );
-        let parts = match split_file_if_needed(
+        let needs_split = tokio::fs::metadata(&downloaded.path)
+            .await
+            .is_ok_and(|m| m.len() > effective_settings.leech_split_size);
+        if needs_split {
+            self.status_ui
+                .tasks
+                .set_status(task_id, TaskStatus::Split, true)
+                .await;
+            self.status_ui.tasks.set_tool(task_id, "rust-split").await;
+            self.status_ui.update_status(chat_id, true).await;
+        }
+        let sp_tasks = Arc::clone(&self.status_ui.tasks);
+        let sp_ui = Arc::clone(&self.status_ui);
+        let sp_start = Instant::now();
+        let parts = match split_file_if_needed_with_progress(
             &downloaded.path,
             &out_dir,
             effective_settings.leech_split_size,
             effective_settings.equal_splits,
             effective_settings.split_ext_suffix,
+            has_user_session,
+            &cancelled,
+            move |done, total| {
+                let tasks = Arc::clone(&sp_tasks);
+                let ui = Arc::clone(&sp_ui);
+                async move {
+                    let speed = done as f64 / sp_start.elapsed().as_secs_f64().max(0.001);
+                    let eta = if speed > 1.0 && total > done {
+                        Some((total - done) as f64 / speed)
+                    } else {
+                        None
+                    };
+                    tasks
+                        .update_progress(task_id, done, Some(total), speed, eta)
+                        .await;
+                    ui.update_status(chat_id, false).await;
+                }
+            },
         )
         .await
         {
@@ -877,6 +1036,7 @@ impl YtdlManager {
                 return;
             }
         };
+        let was_split = parts.len() > 1;
 
         let dm_peer = match session.owner_user_id {
             Some(uid) => match self.settings_store.dm_peer(uid).await {
@@ -969,92 +1129,189 @@ impl YtdlManager {
         let mut upload_err: Option<String> = None;
         let mut dm_unreachable = false;
         let mut dm_copy_err: Option<String> = None;
-        for (idx, part_path) in parts.iter().enumerate() {
-            let part_base = part_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "media.bin".to_owned());
-            let final_name = apply_prefix(
-                &apply_name_substitute(&part_base, &effective_settings.name_substitute),
-                &effective_settings.leech_filename_prefix,
-            );
-            let part_size = tokio::fs::metadata(part_path)
+        if total_parts > 1 && effective_settings.media_group {
+            let mut album_items = Vec::with_capacity(total_parts);
+            for (idx, part_path) in parts.iter().enumerate() {
+                let part_base = part_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "media.bin".to_owned());
+                let final_name = apply_prefix(
+                    &apply_name_substitute(&part_base, &effective_settings.name_substitute),
+                    &effective_settings.leech_filename_prefix,
+                );
+                let part_size = tokio::fs::metadata(part_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(downloaded.file_size);
+                let size_str = format_bytes(part_size);
+                let part_label = format!("{display_title} ({}/{total_parts})", idx + 1);
+                let caption = tpl.render(
+                    "ytdl.upload_caption",
+                    &[
+                        ("title", &part_label),
+                        ("size", &size_str),
+                        ("format", &qual),
+                    ],
+                );
+                album_items.push(AlbumItem {
+                    path: part_path.clone(),
+                    caption,
+                    file_name: Some(final_name),
+                    as_document: effective_settings.as_document || was_split,
+                    max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                });
+            }
+            for chunk in album_items.chunks(MAX_ALBUM_ITEMS) {
+                let up_tasks = Arc::clone(&self.status_ui.tasks);
+                let up_status_ui = Arc::clone(&self.status_ui);
+                let up_cancelled = Arc::clone(&cancelled);
+                match upload_media_group_to_targets(
+                    &client,
+                    primary_peer,
+                    copy_peers,
+                    chunk,
+                    up_cancelled,
+                    Arc::clone(&self.secrets),
+                    move |p| {
+                        let tasks = Arc::clone(&up_tasks);
+                        let status_ui = Arc::clone(&up_status_ui);
+                        async move {
+                            tasks
+                                .update_progress(
+                                    task_id,
+                                    p.uploaded,
+                                    Some(p.total),
+                                    p.speed_bps,
+                                    p.eta_secs,
+                                )
+                                .await;
+                            status_ui.update_status(chat_id, false).await;
+                        }
+                    },
+                )
                 .await
-                .map(|m| m.len())
-                .unwrap_or(downloaded.file_size);
-            let size_str = format_bytes(part_size);
-            let part_label = if total_parts > 1 {
-                format!("{display_title} ({}/{total_parts})", idx + 1)
-            } else {
-                display_title.clone()
-            };
-            let caption = tpl.render(
-                "ytdl.upload_caption",
-                &[
-                    ("title", &part_label),
-                    ("size", &size_str),
-                    ("format", &qual),
-                ],
-            );
-            let up_tasks = Arc::clone(&self.status_ui.tasks);
-            let up_status_ui = Arc::clone(&self.status_ui);
-            let up_cancelled = Arc::clone(&cancelled);
-            let opts = UploadOptions {
-                as_document: effective_settings.as_document,
-                file_name: Some(final_name),
-            };
-            match upload_file_to_targets(
-                &client,
-                primary_peer,
-                copy_peers,
-                part_path,
-                &caption,
-                opts,
-                up_cancelled,
-                Arc::clone(&self.secrets),
-                move |p| {
-                    let tasks = Arc::clone(&up_tasks);
-                    let status_ui = Arc::clone(&up_status_ui);
-                    async move {
-                        tasks
-                            .update_progress(
-                                task_id,
-                                p.uploaded,
-                                Some(p.total),
-                                p.speed_bps,
-                                p.eta_secs,
-                            )
-                            .await;
-                        status_ui.update_status(chat_id, false).await;
+                {
+                    Ok((n, copy_results)) => {
+                        uploaded_bytes = uploaded_bytes.saturating_add(n);
+                        for item in chunk {
+                            let _ = tokio::fs::remove_file(&item.path).await;
+                        }
+                        if has_dump_target && let Some(Err(err)) = copy_results.first() {
+                            let clean = redact_error(err, &self.secrets);
+                            if is_dm_unreachable_error(&clean) {
+                                dm_unreachable = true;
+                                if let Some(uid) = session.owner_user_id {
+                                    self.settings_store.mark_dm_unstarted(uid).await;
+                                }
+                            }
+                            warn!(error = %clean, "failed to copy ytdl album to user DM");
+                            dm_copy_err = Some(clean);
+                        }
                     }
-                },
-            )
-            .await
-            {
-                Ok((n, copy_results)) => {
-                    uploaded_bytes = uploaded_bytes.saturating_add(n);
-                    if has_dump_target && let Some(Err(err)) = copy_results.first() {
-                        let clean = redact_error(err, &self.secrets);
-                        if is_dm_unreachable_error(&clean) {
+                    Err(err) => {
+                        let clean = redact_error(&err, &self.secrets);
+                        if !has_dump_target && is_dm_unreachable_error(&clean) {
                             dm_unreachable = true;
                             if let Some(uid) = session.owner_user_id {
                                 self.settings_store.mark_dm_unstarted(uid).await;
                             }
                         }
-                        warn!(error = %clean, "failed to copy ytdl file to user DM");
-                        dm_copy_err = Some(clean);
+                        upload_err = Some(clean);
+                        break;
                     }
                 }
-                Err(err) => {
-                    let clean = redact_error(&err, &self.secrets);
-                    if !has_dump_target && is_dm_unreachable_error(&clean) {
-                        dm_unreachable = true;
-                        if let Some(uid) = session.owner_user_id {
-                            self.settings_store.mark_dm_unstarted(uid).await;
+            }
+        } else {
+            for (idx, part_path) in parts.iter().enumerate() {
+                let part_base = part_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "media.bin".to_owned());
+                let final_name = apply_prefix(
+                    &apply_name_substitute(&part_base, &effective_settings.name_substitute),
+                    &effective_settings.leech_filename_prefix,
+                );
+                let part_size = tokio::fs::metadata(part_path)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(downloaded.file_size);
+                let size_str = format_bytes(part_size);
+                let part_label = if total_parts > 1 {
+                    format!("{display_title} ({}/{total_parts})", idx + 1)
+                } else {
+                    display_title.clone()
+                };
+                let caption = tpl.render(
+                    "ytdl.upload_caption",
+                    &[
+                        ("title", &part_label),
+                        ("size", &size_str),
+                        ("format", &qual),
+                    ],
+                );
+                let up_tasks = Arc::clone(&self.status_ui.tasks);
+                let up_status_ui = Arc::clone(&self.status_ui);
+                let up_cancelled = Arc::clone(&cancelled);
+                let opts = UploadOptions {
+                    as_document: effective_settings.as_document || was_split,
+                    file_name: Some(final_name),
+                    max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                };
+                match upload_file_to_targets(
+                    &client,
+                    primary_peer,
+                    copy_peers,
+                    part_path,
+                    &caption,
+                    opts,
+                    up_cancelled,
+                    Arc::clone(&self.secrets),
+                    move |p| {
+                        let tasks = Arc::clone(&up_tasks);
+                        let status_ui = Arc::clone(&up_status_ui);
+                        async move {
+                            tasks
+                                .update_progress(
+                                    task_id,
+                                    p.uploaded,
+                                    Some(p.total),
+                                    p.speed_bps,
+                                    p.eta_secs,
+                                )
+                                .await;
+                            status_ui.update_status(chat_id, false).await;
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok((n, copy_results)) => {
+                        uploaded_bytes = uploaded_bytes.saturating_add(n);
+                        let _ = tokio::fs::remove_file(part_path).await;
+                        if has_dump_target && let Some(Err(err)) = copy_results.first() {
+                            let clean = redact_error(err, &self.secrets);
+                            if is_dm_unreachable_error(&clean) {
+                                dm_unreachable = true;
+                                if let Some(uid) = session.owner_user_id {
+                                    self.settings_store.mark_dm_unstarted(uid).await;
+                                }
+                            }
+                            warn!(error = %clean, "failed to copy ytdl file to user DM");
+                            dm_copy_err = Some(clean);
                         }
                     }
-                    upload_err = Some(clean);
-                    break;
+                    Err(err) => {
+                        let clean = redact_error(&err, &self.secrets);
+                        if !has_dump_target && is_dm_unreachable_error(&clean) {
+                            dm_unreachable = true;
+                            if let Some(uid) = session.owner_user_id {
+                                self.settings_store.mark_dm_unstarted(uid).await;
+                            }
+                        }
+                        upload_err = Some(clean);
+                        break;
+                    }
                 }
             }
         }
@@ -1068,8 +1325,9 @@ impl YtdlManager {
             && incomplete_notifier
             && let Some(db) = &self.db
             && let Some(link) = &task_db_key
+            && let Err(err) = db.rm_complete_task(link).await
         {
-            let _ = db.rm_complete_task(link).await;
+            warn!(link, error = %err, "failed to remove completed ytdl task from MongoDB");
         }
 
         match upload_err {
@@ -1155,8 +1413,9 @@ impl YtdlManager {
         if self.settings_store.incomplete_notifier().await
             && let Some(db) = &self.db
             && let Some(link) = task_message_link(chat_id, mid)
+            && let Err(rm_err) = db.rm_complete_task(&link).await
         {
-            let _ = db.rm_complete_task(&link).await;
+            warn!(link = %link, error = %rm_err, "failed to remove failed ytdl task from MongoDB");
         }
         let safe_err = escape_html(err);
         let text = ui().render("common.error_prefix", &[("error", &safe_err)]);
@@ -1164,6 +1423,51 @@ impl YtdlManager {
         self.status_ui.cleanup_if_empty(chat_id).await;
         self.status_ui.update_status(chat_id, true).await;
     }
+}
+
+/// Best-effort estimate of total selected format size from extracted `rdlp` metadata
+/// so disk space and upload capability can be checked **before** downloading starts.
+fn estimate_selected_format_size(info: &rdlp::Info, qual: &str) -> Option<u64> {
+    let best_audio = info
+        .formats
+        .iter()
+        .filter(|f| !f.has_video() && f.has_audio())
+        .filter_map(|f| f.filesize.or(f.filesize_approx))
+        .max();
+    if qual == "bv*+ba/b" || qual == "best" {
+        let best_video = info
+            .formats
+            .iter()
+            .filter(|f| f.has_video())
+            .filter_map(|f| f.filesize.or(f.filesize_approx))
+            .max();
+        return match (best_video, best_audio) {
+            (Some(v), Some(a)) => Some(v.saturating_add(a)),
+            (Some(v), None) => Some(v),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+    }
+    if qual == "ba/b" || qual.starts_with("ba/b-") {
+        return best_audio;
+    }
+    if let Some((vid_id, _)) = qual.split_once('+') {
+        let vid = info
+            .formats
+            .iter()
+            .find(|f| f.format_id == vid_id)
+            .and_then(|f| f.filesize.or(f.filesize_approx));
+        return match (vid, best_audio) {
+            (Some(v), Some(a)) => Some(v.saturating_add(a)),
+            (Some(v), None) => Some(v),
+            _ => None,
+        };
+    }
+    let exact_id = qual.split('/').next().unwrap_or(qual);
+    info.formats
+        .iter()
+        .find(|f| f.format_id == exact_id)
+        .and_then(|f| f.filesize.or(f.filesize_approx))
 }
 
 #[cfg(test)]

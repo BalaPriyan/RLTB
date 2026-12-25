@@ -201,6 +201,8 @@ pub struct UploadOptions {
     pub as_document: bool,
     /// Optional filename sent to Telegram instead of `path`'s basename.
     pub file_name: Option<String>,
+    /// Optional fail-fast max single-file byte limit checked before opening/uploading.
+    pub max_file_bytes: Option<u64>,
 }
 
 /// Upload `path` to `peer` using `grammers` MTProto streaming with periodic progress
@@ -263,6 +265,13 @@ where
         .await
         .map_err(|e| BotError::Upload(format!("cannot stat file: {e}")))?;
     let total_u64 = meta.len();
+    if let Some(max) = options.max_file_bytes
+        && total_u64 > max
+    {
+        return Err(BotError::Upload(format!(
+            "file ({total_u64} bytes) exceeds active uploader limit ({max} bytes); enable splitting or lower LEECH_SPLIT_SIZE"
+        )));
+    }
     let total_usize = usize::try_from(total_u64)
         .map_err(|_| BotError::Upload("file exceeds platform usize limit".into()))?;
     let file_name = options
@@ -388,6 +397,229 @@ where
     }
 
     Ok((total_u64, copy_results))
+}
+
+/// Maximum items allowed in a single Telegram media album.
+pub const MAX_ALBUM_ITEMS: usize = 10;
+
+/// Item descriptor for [`upload_media_group_to_targets`].
+pub struct AlbumItem {
+    pub path: std::path::PathBuf,
+    pub caption: String,
+    pub file_name: Option<String>,
+    pub as_document: bool,
+    pub max_file_bytes: Option<u64>,
+}
+
+/// Upload a batch of files (up to `10` per Telegram album) once to `primary_peer` via
+/// `client.send_album`, then re-send the server-side media handles to each peer in `copy_peers`.
+///
+/// Returns `(total_bytes_uploaded, per_copy_peer_results)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_media_group_to_targets<F, Fut>(
+    client: &Client,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    items: &[AlbumItem],
+    cancelled: Arc<AtomicBool>,
+    secrets: Arc<[String]>,
+    mut on_progress: F,
+) -> Result<(u64, Vec<Result<(), BotError>>), BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    use grammers_client::media::InputMedia;
+
+    if items.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut total_all = 0u64;
+    let mut sizes = Vec::with_capacity(items.len());
+    for item in items {
+        let meta = tokio::fs::metadata(&item.path)
+            .await
+            .map_err(|e| BotError::Upload(format!("cannot stat file: {e}")))?;
+        let sz = meta.len();
+        if let Some(max) = item.max_file_bytes
+            && sz > max
+        {
+            return Err(BotError::Upload(format!(
+                "album item ({sz} bytes) exceeds active uploader limit ({max} bytes); enable splitting or lower LEECH_SPLIT_SIZE"
+            )));
+        }
+        total_all = total_all.saturating_add(sz);
+        sizes.push(sz);
+    }
+
+    let start = Instant::now();
+    let uploaded_base = Arc::new(AtomicU64::new(0));
+    let mut uploaded_so_far = 0u64;
+    let mut album_medias = Vec::with_capacity(items.len());
+
+    // Live 1s progress ticker across all album items so multi-GB albums never look frozen at 0%.
+    let cur_item_counter: Arc<tokio::sync::RwLock<Arc<AtomicU64>>> =
+        Arc::new(tokio::sync::RwLock::new(Arc::new(AtomicU64::new(0))));
+    let ticker_base = Arc::clone(&uploaded_base);
+    let ticker_cur = Arc::clone(&cur_item_counter);
+    let ticker_cancel = Arc::clone(&cancelled);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let reporter = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = interval.tick() => {
+                    if ticker_cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let base = ticker_base.load(Ordering::Relaxed);
+                    let cur = ticker_cur.read().await.load(Ordering::Relaxed);
+                    let uploaded = base.saturating_add(cur).min(total_all);
+                    let elapsed = start.elapsed();
+                    let secs = elapsed.as_secs_f64().max(0.001);
+                    let speed_bps = uploaded as f64 / secs;
+                    let eta_secs = if speed_bps > 0.0 && total_all > uploaded {
+                        Some((total_all - uploaded) as f64 / speed_bps)
+                    } else {
+                        None
+                    };
+                    on_progress(UploadProgress {
+                        uploaded,
+                        total: total_all,
+                        speed_bps,
+                        eta_secs,
+                        elapsed,
+                    }).await;
+                }
+            }
+        }
+    });
+
+    for (idx, item) in items.iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            let _ = stop_tx.send(());
+            let _ = reporter.await;
+            return Err(BotError::Upload("Stopped by User!".into()));
+        }
+        let sz = sizes[idx];
+        let sz_usize = match usize::try_from(sz) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = stop_tx.send(());
+                let _ = reporter.await;
+                return Err(BotError::Upload("file exceeds platform usize limit".into()));
+            }
+        };
+        let fname = item
+            .file_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                item.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "media.bin".to_owned())
+            });
+        let file = match File::open(&item.path).await {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = stop_tx.send(());
+                let _ = reporter.await;
+                return Err(BotError::Upload(format!("cannot open file: {e}")));
+            }
+        };
+        let counter = Arc::new(AtomicU64::new(0));
+        *cur_item_counter.write().await = Arc::clone(&counter);
+        let mut reader = ProgressReader::new(file, Arc::clone(&counter));
+        let upload_res = tokio::select! {
+            res = client.upload_stream(&mut reader, sz_usize, fname) => {
+                res.map_err(|e| BotError::Upload(format!("MTProto upload failed: {}", redact_error(&e, &secrets))))
+            }
+            () = wait_cancelled(Arc::clone(&cancelled)) => {
+                Err(BotError::Upload("Stopped by User!".into()))
+            }
+        };
+        let uploaded = match upload_res {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = stop_tx.send(());
+                let _ = reporter.await;
+                return Err(e);
+            }
+        };
+        uploaded_so_far = uploaded_so_far.saturating_add(sz);
+        uploaded_base.store(uploaded_so_far, Ordering::Relaxed);
+        cur_item_counter.read().await.store(0, Ordering::Relaxed);
+
+        let mut im = InputMedia::new().caption(&item.caption);
+        im = match choose_upload_kind(&item.path, item.as_document) {
+            UploadKind::Photo => im.photo(uploaded),
+            UploadKind::Video => {
+                let (duration, w, h) = probe_video_meta(&item.path).await;
+                im.mime_type(video_mime_type(&item.path))
+                    .document(uploaded)
+                    .attribute(Attribute::Video {
+                        round_message: false,
+                        supports_streaming: true,
+                        duration,
+                        w,
+                        h,
+                    })
+            }
+            UploadKind::File => im.file(uploaded),
+        };
+        album_medias.push(im);
+    }
+
+    let _ = stop_tx.send(());
+    let _ = reporter.await;
+
+    let sent_msgs = client
+        .send_album(primary_peer, album_medias)
+        .await
+        .map_err(|e| {
+            BotError::Upload(format!(
+                "failed to send album: {}",
+                redact_error(&e, &secrets)
+            ))
+        })?;
+
+    let mut copy_results = Vec::with_capacity(copy_peers.len());
+    if !copy_peers.is_empty() {
+        let mut reusable: Vec<(String, grammers_client::media::Media)> = Vec::new();
+        for (idx, maybe_msg) in sent_msgs.into_iter().enumerate() {
+            if let Some(m) = maybe_msg.and_then(|msg| msg.media()) {
+                let cap = items
+                    .get(idx)
+                    .map(|it| it.caption.clone())
+                    .unwrap_or_default();
+                reusable.push((cap, m));
+            }
+        }
+        for &target in copy_peers {
+            if reusable.is_empty() {
+                copy_results.push(Err(BotError::Upload(
+                    "sent album contained no reusable media handles".into(),
+                )));
+                continue;
+            }
+            let copy_album: Vec<InputMedia> = reusable
+                .iter()
+                .map(|(cap, m)| InputMedia::new().caption(cap).copy_media(m))
+                .collect();
+            match client.send_album(target, copy_album).await {
+                Ok(_) => copy_results.push(Ok(())),
+                Err(e) => copy_results.push(Err(BotError::Upload(format!(
+                    "failed to copy album to target chat: {}",
+                    redact_error(&e, &secrets)
+                )))),
+            }
+        }
+    }
+
+    Ok((total_all, copy_results))
 }
 
 #[cfg(test)]
