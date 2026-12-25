@@ -119,6 +119,8 @@ impl RuntimeSettings {
             as_document: self.as_document,
             media_group: false,
             leech_filename_prefix: self.leech_filename_prefix.clone(),
+            leech_caption: String::new(),
+            thumbnail_path: None,
             leech_dump_chat: self.leech_dump_chat,
             leech_split_size: mltb_config::resolve_leech_split_size_for(
                 self.leech_split_size,
@@ -172,6 +174,7 @@ pub struct UserSettings {
     pub split_ext_suffix: Option<bool>,
     pub media_group: Option<bool>,
     pub leech_filename_prefix: Option<String>,
+    pub leech_caption: Option<String>,
     pub leech_dump_chat: Option<i64>,
     pub leech_split_size: Option<u64>,
     pub name_substitute: Option<String>,
@@ -189,6 +192,7 @@ impl UserSettings {
             split_ext_suffix: doc.get_bool("SPLIT_EXT_SUFFIX").ok(),
             media_group: doc.get_bool("MEDIA_GROUP").ok(),
             leech_filename_prefix: doc.get_str("LEECH_FILENAME_PREFIX").ok().map(str::to_owned),
+            leech_caption: doc.get_str("LEECH_CAPTION").ok().map(str::to_owned),
             leech_dump_chat: doc.get_i64("LEECH_DUMP_CHAT").ok(),
             leech_split_size: doc
                 .get_i64("LEECH_SPLIT_SIZE")
@@ -239,6 +243,9 @@ impl UserSettings {
         if let Some(ref v) = self.leech_filename_prefix {
             d.insert("LEECH_FILENAME_PREFIX", v.as_str());
         }
+        if let Some(ref v) = self.leech_caption {
+            d.insert("LEECH_CAPTION", v.as_str());
+        }
         if let Some(v) = self.leech_dump_chat {
             d.insert("LEECH_DUMP_CHAT", v);
         }
@@ -265,6 +272,7 @@ impl UserSettings {
             + usize::from(self.split_ext_suffix.is_some())
             + usize::from(self.media_group.is_some())
             + usize::from(self.leech_filename_prefix.is_some())
+            + usize::from(self.leech_caption.is_some())
             + usize::from(self.leech_dump_chat.is_some())
             + usize::from(self.leech_split_size.is_some())
             + usize::from(self.name_substitute.is_some())
@@ -296,6 +304,9 @@ pub fn merge_transfer_settings_for(
         }
         if let Some(ref v) = u.leech_filename_prefix {
             base.leech_filename_prefix = v.clone();
+        }
+        if let Some(ref v) = u.leech_caption {
+            base.leech_caption = v.clone();
         }
         if let Some(v) = u.leech_dump_chat {
             base.leech_dump_chat = v;
@@ -353,9 +364,17 @@ pub fn format_name_sub_rules(rules: &[NameSubRule]) -> String {
 /// Active interactive text prompt awaiting the user's next message.
 #[derive(Debug, Clone)]
 pub enum PendingKind {
-    BotSetting { key: String },
+    BotSetting {
+        key: String,
+    },
     BotPrivateFile,
-    UserSetting { key: String },
+    UserSetting {
+        key: String,
+    },
+    UserThumbnail {
+        menu_msg: Option<Box<GrMessage>>,
+        prompt_msg: Option<Box<GrMessage>>,
+    },
     RssSubscribe,
 }
 
@@ -569,7 +588,14 @@ impl SettingsStore {
         let g = self.global.read().await;
         let users = self.users.read().await;
         let u = user_id.and_then(|id| users.get(&id));
-        merge_transfer_settings_for(&g, u, self.has_user_session())
+        let mut eff = merge_transfer_settings_for(&g, u, self.has_user_session());
+        if let Some(uid) = user_id {
+            let thumb = crate::transfer_opts::user_thumbnail_path(uid);
+            if thumb.is_file() {
+                eff.thumbnail_path = Some(thumb);
+            }
+        }
+        eff
     }
 
     /// Current `INCOMPLETE_TASK_NOTIFIER` boolean flag.
@@ -940,6 +966,13 @@ impl SettingsStore {
                     .clone()
                     .unwrap_or_else(|| "default".to_owned())
             }
+            "LEECH_CAPTION" => {
+                entry.leech_caption = opt_string(val);
+                entry
+                    .leech_caption
+                    .clone()
+                    .unwrap_or_else(|| "default".to_owned())
+            }
             "LEECH_DUMP_CHAT" => {
                 entry.leech_dump_chat = if val == "-" {
                     None
@@ -1018,6 +1051,80 @@ impl SettingsStore {
         drop(users);
         self.persist_user(user_id, &cloned).await;
         Ok(summary)
+    }
+
+    /// Save or clear a user's custom thumbnail (`private_files/thumb_<uid>.jpg` + MongoDB `settings.files`).
+    pub async fn handle_user_thumbnail_input(
+        &self,
+        client: &Client,
+        user_id: i64,
+        message: &GrMessage,
+    ) -> Result<String, String> {
+        let safe_name = format!("thumb_{user_id}.jpg");
+        let dest = crate::transfer_opts::user_thumbnail_path(user_id);
+        if let Some(media) = message.media() {
+            let is_valid = matches!(media, Media::Photo(_))
+                || matches!(
+                    &media,
+                    Media::Document(doc) if doc
+                        .name()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .ends_with(".jpg")
+                        || doc
+                            .name()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .ends_with(".jpeg")
+                        || doc
+                            .name()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .ends_with(".png")
+                        || doc
+                            .name()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .ends_with(".webp")
+                );
+            if !is_valid {
+                return Err("Send a photo or image document (jpg/png/webp).".to_owned());
+            }
+            let mut bytes = Vec::new();
+            let mut stream = client.iter_download(&media);
+            while let Some(chunk) = stream
+                .next()
+                .await
+                .map_err(|e| format!("failed to download thumbnail: {e}"))?
+            {
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() > MAX_PRIVATE_FILE_BYTES {
+                    return Err("Thumbnail exceeds 5 MiB limit.".to_owned());
+                }
+            }
+            tokio::fs::create_dir_all(PRIVATE_FILES_DIR)
+                .await
+                .map_err(|e| format!("cannot create {PRIVATE_FILES_DIR}: {e}"))?;
+            tokio::fs::write(&dest, &bytes)
+                .await
+                .map_err(|e| format!("cannot save thumbnail: {e}"))?;
+            if let Some(db) = &self.db {
+                db.update_private_file(&safe_name, Some(bytes))
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok("✅ Custom thumbnail saved.".to_owned());
+        }
+        if message.text().trim() == "-" {
+            let _ = tokio::fs::remove_file(&dest).await;
+            if let Some(db) = &self.db {
+                db.update_private_file(&safe_name, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok("🗑 Custom thumbnail cleared.".to_owned());
+        }
+        Err("Send a photo/image or send - to clear your thumbnail.".to_owned())
     }
 
     /// Clear all customizable settings for `user_id` (preserving `AUTH`, `SUDO`, and binary files).
@@ -1189,6 +1296,8 @@ impl SettingsStore {
         let eff_prefix = u
             .and_then(|x| x.leech_filename_prefix.as_deref())
             .unwrap_or(&g.leech_filename_prefix);
+        let eff_caption = u.and_then(|x| x.leech_caption.as_deref()).unwrap_or("");
+        let has_thumb = crate::transfer_opts::user_thumbnail_path(user_id).is_file();
         let eff_dump = u
             .and_then(|x| x.leech_dump_chat)
             .unwrap_or(g.leech_dump_chat);
@@ -1221,12 +1330,15 @@ impl SettingsStore {
             "<b>User Settings</b> (<code>{user_id}</code>)\n<i>Personal overrides saved in MongoDB </i><code>users</code><i>. Send </i><code>-</code><i> to reset a field.</i>\n\n\
 <b>As Document:</b> <code>{eff_doc}</code> | <b>Equal Splits:</b> <code>{eff_eq}</code>\n\
 <b>Split Ext Suffix:</b> <code>{eff_ext}</code> | <b>Media Group:</b> <code>{eff_mg}</code>\n\
-<b>Prefix:</b> <code>{}</code>\n\
+<b>Prefix:</b> <code>{}</code> | <b>Thumbnail:</b> <code>{}</code>\n\
+<b>Caption:</b> <code>{}</code>\n\
 <b>Dump Chat:</b> <code>{eff_dump}</code> | <b>Split Size:</b> <code>{split_label}</code>\n\
 <b>Excluded Ext:</b> <code>{}</code>\n\
 <b>Included Ext:</b> <code>{}</code>\n\
 <b>Name Substitute:</b> <code>{}</code>",
             escape_html(empty_or(eff_prefix, "None")),
+            if has_thumb { "Custom" } else { "None" },
+            escape_html(empty_or(eff_caption, "Default")),
             escape_html(empty_or(eff_excl, "None")),
             escape_html(empty_or(eff_incl, "None")),
             escape_html(empty_or(eff_sub, "None")),
@@ -1255,6 +1367,7 @@ impl SettingsStore {
         );
         for (label, key) in [
             ("Prefix", "LEECH_FILENAME_PREFIX"),
+            ("Caption", "LEECH_CAPTION"),
             ("Dump Chat", "LEECH_DUMP_CHAT"),
             ("Split Size", "LEECH_SPLIT_SIZE"),
             ("Excluded Ext", "EXCLUDED_EXTENSIONS"),
@@ -1267,6 +1380,11 @@ impl SettingsStore {
                 ButtonPosition::Body,
             );
         }
+        bm.data_button(
+            "Thumbnail",
+            format!("us:th:{user_id}"),
+            ButtonPosition::Body,
+        );
         bm.data_button(
             "Reset Mine",
             format!("us:rst:{user_id}"),
@@ -1428,6 +1546,13 @@ impl SettingsStore {
         }
     }
 
+    /// Build the latest `/usetting` menu text and keyboard for `user_id`.
+    pub async fn render_user_settings_menu(&self, user_id: i64) -> (String, ReplyMarkup) {
+        let g = self.global.read().await;
+        let users = self.users.read().await;
+        Self::user_settings_menu(user_id, &g, users.get(&user_id), self.has_user_session())
+    }
+
     /// Handle `/usetting` (`/us`).
     pub async fn handle_usetting_cmd(&self, message: &GrMessage) {
         let Some(uid) = message.sender_id().and_then(|id| id.bot_api_dialog_id()) else {
@@ -1513,6 +1638,26 @@ impl SettingsStore {
                     let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
                 }
             }
+            "th" => {
+                let menu_msg = query.load_message().await.ok().map(Box::new);
+                let _ = query.answer().send().await;
+                let prompt = "Send a photo/image (≤ 5 MiB) to set your custom thumbnail, or send <code>-</code> to clear it (60s timeout):";
+                let prompt_msg = query
+                    .answer()
+                    .reply(html_message(prompt))
+                    .await
+                    .ok()
+                    .map(Box::new);
+                self.set_prompt(
+                    chat_id,
+                    clicker,
+                    PendingKind::UserThumbnail {
+                        menu_msg,
+                        prompt_msg,
+                    },
+                )
+                .await;
+            }
             "ed" => {
                 let key = parts.get(3).copied().unwrap_or("").to_owned();
                 self.set_prompt(
@@ -1528,6 +1673,9 @@ impl SettingsStore {
                         " Accepts bytes or e.g. <code>500MB</code>, <code>1.5GB</code>, <code>2GB</code> (0 = auto {}).",
                         mltb_downloader::common::format_bytes(max)
                     )
+                } else if key == "LEECH_CAPTION" {
+                    " Placeholders: <code>{filename}</code>, <code>{size}</code>, <code>{part}</code>, <code>{parts}</code>."
+                        .to_owned()
                 } else {
                     String::new()
                 };
@@ -1572,9 +1720,10 @@ impl SettingsStore {
                         };
                         let auth = d.get_bool("AUTH").unwrap_or(false);
                         let sudo = d.get_bool("SUDO").unwrap_or(false);
+                        let dm = d.get_bool("DM_STARTED").unwrap_or(false);
                         let overrides = UserSettings::from_doc(&d).override_count();
                         lines.push(format!(
-                            "<code>{uid}</code> | AUTH: {auth} | SUDO: {sudo} | Overrides: {overrides}"
+                            "<code>{uid}</code> | AUTH: {auth} | SUDO: {sudo} | DM: {dm} | Overrides: {overrides}"
                         ));
                     }
                 }
@@ -1590,25 +1739,30 @@ impl SettingsStore {
             }
         } else {
             let users = self.users.read().await;
+            let dm_started = self.dm_started.read().await;
             let mut ids: HashSet<i64> = users.keys().copied().collect();
             ids.extend(&access.authorized_chats);
             ids.extend(&access.sudo_users);
+            ids.extend(dm_started.iter().copied());
             let mut sorted: Vec<i64> = ids.into_iter().collect();
             sorted.sort_unstable();
             for uid in sorted {
                 let auth = access.authorized_chats.contains(&uid);
                 let sudo = access.sudo_users.contains(&uid);
+                let dm = dm_started.contains(&uid);
                 let overrides = users.get(&uid).map_or(0, UserSettings::override_count);
                 lines.push(format!(
-                    "<code>{uid}</code> | AUTH: {auth} | SUDO: {sudo} | Overrides: {overrides}"
+                    "<code>{uid}</code> | AUTH: {auth} | SUDO: {sudo} | DM: {dm} | Overrides: {overrides}"
                 ));
             }
         }
 
         let body = if lines.is_empty() {
-            "<b>Users</b>\n<i>No users stored yet.</i>".to_owned()
+            mltb_core::ui().get("users.empty").to_owned()
         } else {
-            format!("<b>Users ({})</b>\n{}", lines.len(), lines.join("\n"))
+            let count_s = lines.len().to_string();
+            let joined = lines.join("\n");
+            mltb_core::ui().render("users.header", &[("count", &count_s), ("lines", &joined)])
         };
 
         if body.len() <= 3800 {
@@ -1627,7 +1781,7 @@ impl SettingsStore {
             .await
         {
             let input = grammers_client::message::InputMessage::new()
-                .text("Users list")
+                .text(mltb_core::ui().get("users.file_caption"))
                 .document(uploaded);
             let _ = message.reply(input).await;
         }

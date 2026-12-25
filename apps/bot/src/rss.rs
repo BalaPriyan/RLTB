@@ -215,10 +215,10 @@ impl RssManager {
         let snap = user_feeds.clone();
         drop(map);
         self.persist_user(user_id, &snap).await;
-        Ok(format!(
-            "Subscribed: <b>{}</b> ({} item(s) seen)",
-            escape_html(&title),
-            items.len()
+        let count_s = items.len().to_string();
+        Ok(mltb_core::ui().render(
+            "rss.subscribed",
+            &[("title", &escape_html(&title)), ("count", &count_s)],
         ))
     }
 
@@ -286,8 +286,16 @@ impl RssManager {
         rss_chat: i64,
         is_sudo: bool,
     ) -> (String, ReplyMarkup) {
-        let text = format!(
-            "<b>RSS Menu</b>\n<b>Your Subscriptions:</b> <code>{count}</code>\n<b>Poll Delay:</b> <code>{delay}s</code> | <b>RSS Chat:</b> <code>{rss_chat}</code>"
+        let count_s = count.to_string();
+        let delay_s = delay.to_string();
+        let chat_s = rss_chat.to_string();
+        let text = mltb_core::ui().render(
+            "rss.menu_header",
+            &[
+                ("count", &count_s),
+                ("delay", &delay_s),
+                ("rss_chat", &chat_s),
+            ],
         );
         let mut bm = ButtonMaker::new();
         bm.data_button("Subscribe", format!("rsf:sub:{uid}"), ButtonPosition::Body);
@@ -339,7 +347,7 @@ impl RssManager {
                     .set_prompt(chat_id, clicker, PendingKind::RssSubscribe)
                     .await;
                 let _ = query.answer().send().await;
-                let prompt = "Send: <code>Title https://feed-url [-inf w1|w2] [-exf w3|w4]</code> (60s timeout)";
+                let prompt = mltb_core::ui().get("rss.subscribe_prompt");
                 let _ = query.answer().reply(html_message(prompt)).await;
             }
             "lst" => {
@@ -348,11 +356,11 @@ impl RssManager {
                 let Some(user_feeds) = list_opt.filter(|m| !m.is_empty()) else {
                     let _ = query
                         .answer()
-                        .reply(html_message("<i>No RSS subscriptions yet.</i>"))
+                        .reply(html_message(mltb_core::ui().get("rss.empty")))
                         .await;
                     return;
                 };
-                let mut text = String::from("<b>Your RSS Subscriptions</b>\n");
+                let mut text = mltb_core::ui().get("rss.list_header").to_owned();
                 let mut bm = ButtonMaker::new();
                 for (idx, (title, sub)) in user_feeds.iter().enumerate() {
                     let fkey = feed_key(title);
@@ -399,7 +407,8 @@ impl RssManager {
                 };
                 match self.fetch_feed(&sub.link).await {
                     Ok(items) if !items.is_empty() => {
-                        let mut out = format!("<b>Latest from {}</b>\n", escape_html(&sub.title));
+                        let mut out = mltb_core::ui()
+                            .render("rss.latest_header", &[("title", &escape_html(&sub.title))]);
                         for (i, it) in items.iter().take(5).enumerate() {
                             out.push_str(&format!(
                                 "\n{}. <a href=\"{}\">{}</a>",
@@ -413,7 +422,7 @@ impl RssManager {
                     Ok(_) => {
                         let _ = query
                             .answer()
-                            .reply(html_message("<i>Feed returned 0 items.</i>"))
+                            .reply(html_message(mltb_core::ui().get("rss.list_empty")))
                             .await;
                     }
                     Err(err) => {
@@ -443,7 +452,11 @@ impl RssManager {
                     self.persist_user(clicker, &snap).await;
                     let _ = query.answer().text(format!("{st} {title}")).send().await;
                 } else {
-                    let _ = query.answer().alert("Feed not found.").send().await;
+                    let _ = query
+                        .answer()
+                        .alert(mltb_core::ui().get("rss.not_found"))
+                        .send()
+                        .await;
                 }
             }
             "del" => {
@@ -463,7 +476,11 @@ impl RssManager {
                     self.persist_user(clicker, &snap).await;
                     let _ = query.answer().text(format!("Deleted {title}")).send().await;
                 } else {
-                    let _ = query.answer().alert("Feed already deleted.").send().await;
+                    let _ = query
+                        .answer()
+                        .alert(mltb_core::ui().get("rss.already_deleted"))
+                        .send()
+                        .await;
                 }
             }
             "pa" | "re" => {
@@ -483,7 +500,11 @@ impl RssManager {
                 }
                 let _ = query
                     .answer()
-                    .text(if pause { "All paused." } else { "All resumed." })
+                    .text(mltb_core::ui().get(if pause {
+                        "rss.paused_all"
+                    } else {
+                        "rss.resumed_all"
+                    }))
                     .send()
                     .await;
             }
@@ -492,7 +513,7 @@ impl RssManager {
                 self.persist_user(clicker, &BTreeMap::new()).await;
                 let _ = query
                     .answer()
-                    .text("All subscriptions deleted.")
+                    .text(mltb_core::ui().get("rss.deleted_all"))
                     .send()
                     .await;
             }
@@ -503,7 +524,11 @@ impl RssManager {
                 {
                     warn!(error = %err, "failed to truncate rss collection in MongoDB");
                 }
-                let _ = query.answer().text("RSS collection dropped.").send().await;
+                let _ = query
+                    .answer()
+                    .text(mltb_core::ui().get("rss.truncated"))
+                    .send()
+                    .await;
             }
             _ => {
                 let _ = query.answer().send().await;

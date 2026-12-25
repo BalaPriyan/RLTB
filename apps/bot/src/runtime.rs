@@ -142,6 +142,35 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                             Err(e) => format!("❌ {}", escape_html(&e)),
                                         }
                                     }
+                                    PendingKind::UserThumbnail {
+                                        menu_msg,
+                                        prompt_msg,
+                                    } => {
+                                        match settings_store
+                                            .handle_user_thumbnail_input(&client, uid, &message)
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                let _ = message.delete().await;
+                                                if let Some(p) = prompt_msg {
+                                                    let _ = p.delete().await;
+                                                }
+                                                if let Some(m) = menu_msg {
+                                                    let (text, markup) = settings_store
+                                                        .render_user_settings_menu(uid)
+                                                        .await;
+                                                    let _ = m
+                                                        .edit(
+                                                            html_message(&text)
+                                                                .reply_markup(markup),
+                                                        )
+                                                        .await;
+                                                }
+                                                return;
+                                            }
+                                            Err(e) => format!("❌ {}", escape_html(&e)),
+                                        }
+                                    }
                                     PendingKind::RssSubscribe => {
                                         match rss.subscribe(uid, chat_id, raw).await {
                                             Ok(msg) => format!("✅ {msg}"),
@@ -556,8 +585,10 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
             let Some(peer) = leech.known_peer(chat_id).await else {
                 continue;
             };
-            let notice = format!(
-                "Bot is <b>{shutdown_reason}</b>. Cancelled <b>{count}</b> active task(s); incomplete task records are preserved."
+            let count_s = count.to_string();
+            let notice = mltb_core::ui().render(
+                "shutdown.cancelled_notice",
+                &[("reason", shutdown_reason), ("count", &count_s)],
             );
             match tokio::time::timeout(
                 std::time::Duration::from_secs(3),

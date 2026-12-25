@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use tokio::process::Command;
-use tokio::time::{sleep, timeout};
+#[cfg(not(windows))]
+use tokio::time::sleep;
+use tokio::time::timeout;
 
 /// Lightweight host snapshot for the `/status` footer.
 #[derive(Debug, Clone, Copy, Default)]
@@ -59,12 +61,26 @@ pub struct DiskInfo {
 impl SystemStats {
     /// Collect a fast CPU/RAM/free-disk snapshot for `/status` footers.
     pub async fn quick_status() -> QuickStatus {
-        let (mem, disk, cpu_pct) =
-            tokio::join!(read_proc_meminfo(), read_df_root(), sample_cpu_percent());
-        QuickStatus {
-            cpu_pct,
-            ram_pct: mem.and_then(|m| pct(m.mem_used, m.mem_total)),
-            disk_free: disk.map(|d| d.free),
+        #[cfg(windows)]
+        {
+            if let Some(w) = read_windows_snapshot().await {
+                return QuickStatus {
+                    cpu_pct: w.cpu_pct,
+                    ram_pct: pct(w.mem_used, w.mem_total),
+                    disk_free: (w.disk_free > 0).then_some(w.disk_free),
+                };
+            }
+            QuickStatus::default()
+        }
+        #[cfg(not(windows))]
+        {
+            let (mem, disk, cpu_pct) =
+                tokio::join!(read_proc_meminfo(), read_df_root(), sample_cpu_percent());
+            QuickStatus {
+                cpu_pct,
+                ram_pct: mem.and_then(|m| pct(m.mem_used, m.mem_total)),
+                disk_free: disk.map(|d| d.free),
+            }
         }
     }
 
@@ -74,6 +90,37 @@ impl SystemStats {
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
 
+        #[cfg(windows)]
+        let (win, ffmpeg_version, node_version) = tokio::join!(
+            read_windows_snapshot(),
+            probe_first_line("ffmpeg", &["-version"], |line| {
+                line.split_whitespace().nth(2).map(str::to_owned)
+            }),
+            probe_first_line("node", &["-v"], |line| {
+                let trimmed = line.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
+        );
+        #[cfg(windows)]
+        let (mem, disk, os_uptime_secs, cpu_pct, net) = {
+            let mem = win.map(|w| MemInfo {
+                mem_total: w.mem_total,
+                mem_available: w.mem_free,
+                mem_used: w.mem_used,
+                swap_total: w.swap_total,
+                swap_free: w.swap_total.saturating_sub(w.swap_used),
+            });
+            let disk = win.filter(|w| w.disk_total > 0).map(|w| DiskInfo {
+                total: w.disk_total,
+                used: w.disk_total.saturating_sub(w.disk_free),
+                free: w.disk_free,
+            });
+            let os_up = win.and_then(|w| w.os_uptime_secs);
+            let cpu = win.and_then(|w| w.cpu_pct);
+            (mem, disk, os_up, cpu, None::<(u64, u64)>)
+        };
+
+        #[cfg(not(windows))]
         let (mem, disk, os_uptime_secs, cpu_pct, net, ffmpeg_version, node_version) = tokio::join!(
             read_proc_meminfo(),
             read_df_root(),
@@ -158,21 +205,138 @@ fn pct(used: u64, total: u64) -> Option<f64> {
     }
 }
 
+/// Parsed values from Windows CIM + `DriveInfo` telemetry probe.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WinSnapshot {
+    pub cpu_pct: Option<f64>,
+    pub mem_total: u64,
+    pub mem_free: u64,
+    pub mem_used: u64,
+    pub swap_total: u64,
+    pub swap_used: u64,
+    pub disk_total: u64,
+    pub disk_free: u64,
+    pub os_uptime_secs: Option<u64>,
+}
+
+/// Parse pipe-delimited Windows telemetry line:
+/// `cpu|mem_total_kib|mem_free_kib|swap_total_mib|swap_used_mib|disk_total_b|disk_free_b|os_uptime_secs`.
+#[must_use]
+pub fn parse_windows_snapshot(input: &str) -> Option<WinSnapshot> {
+    let line = input.lines().rev().find(|l| l.contains('|'))?;
+    let parts: Vec<&str> = line.trim().split('|').collect();
+    if parts.len() < 8 {
+        return None;
+    }
+    let cpu_pct = parts[0]
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.min(100.0));
+    let mem_total = parts[1].trim().parse::<u64>().ok()?.saturating_mul(1024);
+    let mem_free = parts[2].trim().parse::<u64>().ok()?.saturating_mul(1024);
+    let swap_total = parts[3]
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(1024 * 1024);
+    let swap_used = parts[4]
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(0)
+        .saturating_mul(1024 * 1024);
+    let disk_total = parts[5].trim().parse::<u64>().unwrap_or(0);
+    let disk_free = parts[6].trim().parse::<u64>().unwrap_or(0);
+    let os_uptime_secs = parts[7].trim().parse::<u64>().ok();
+    Some(WinSnapshot {
+        cpu_pct,
+        mem_total,
+        mem_free,
+        mem_used: mem_total.saturating_sub(mem_free),
+        swap_total,
+        swap_used,
+        disk_total,
+        disk_free,
+        os_uptime_secs,
+    })
+}
+
+#[cfg(windows)]
+const WIN_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+async fn read_windows_snapshot() -> Option<WinSnapshot> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    use tokio::sync::Mutex;
+
+    static CACHE: OnceLock<Mutex<Option<(Instant, WinSnapshot)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((ts, snap)) = *guard
+        && ts.elapsed() < WIN_CACHE_TTL
+    {
+        return Some(snap);
+    }
+
+    let script = "$os = Get-CimInstance Win32_OperatingSystem; \
+$cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; \
+$pf = Get-CimInstance Win32_PageFileUsage; \
+$swT = if ($pf) { ($pf | Measure-Object -Property AllocatedBaseSize -Sum).Sum } else { 0 }; \
+$swU = if ($pf) { ($pf | Measure-Object -Property CurrentUsage -Sum).Sum } else { 0 }; \
+$drv = [System.IO.DriveInfo]::new((Get-Location).Path); \
+$up = [int64]((Get-Date) - $os.LastBootUpTime).TotalSeconds; \
+Write-Output ('{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}' -f $cpu, $os.TotalVisibleMemorySize, $os.FreePhysicalMemory, $swT, $swU, $drv.TotalSize, $drv.AvailableFreeSpace, $up)";
+
+    let output = timeout(
+        Duration::from_secs(5),
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok();
+
+    if let Some(out) = output
+        && out.status.success()
+        && let Some(snap) = parse_windows_snapshot(&String::from_utf8_lossy(&out.stdout))
+    {
+        *guard = Some((Instant::now(), snap));
+        return Some(snap);
+    }
+    // Fall back to last cached snapshot on transient failure instead of flashing N/A.
+    guard.map(|(_, snap)| snap)
+}
+
+#[cfg(not(windows))]
 async fn read_proc_meminfo() -> Option<MemInfo> {
     let contents = tokio::fs::read_to_string("/proc/meminfo").await.ok()?;
     parse_meminfo(&contents)
 }
 
+#[cfg(not(windows))]
 async fn read_proc_uptime() -> Option<u64> {
     let contents = tokio::fs::read_to_string("/proc/uptime").await.ok()?;
     parse_uptime(&contents)
 }
 
+#[cfg(not(windows))]
 async fn read_proc_net_dev() -> Option<(u64, u64)> {
     let contents = tokio::fs::read_to_string("/proc/net/dev").await.ok()?;
     parse_net_dev(&contents)
 }
 
+#[cfg(not(windows))]
 async fn sample_cpu_percent() -> Option<f64> {
     let first = tokio::fs::read_to_string("/proc/stat").await.ok()?;
     let (total1, idle1) = parse_cpu_stat(&first)?;
@@ -188,6 +352,7 @@ async fn sample_cpu_percent() -> Option<f64> {
     Some((busy as f64 / total_delta as f64) * 100.0)
 }
 
+#[cfg(not(windows))]
 async fn read_df_root() -> Option<DiskInfo> {
     let output = timeout(
         Duration::from_secs(3),
@@ -405,5 +570,23 @@ Inter-|   Receive                                                |  Transmit
   eth1:  512  5 0 0 0 0 0 0  256  4 0 0 0 0 0 0
 ";
         assert_eq!(parse_net_dev(net), Some((1536, 2304)));
+    }
+
+    #[test]
+    fn parses_windows_snapshot_line() {
+        let snap =
+            parse_windows_snapshot("39|16437400|7008356|9216|52|511817687040|306659274752|8131\n")
+                .unwrap();
+        assert_eq!(snap.cpu_pct, Some(39.0));
+        assert_eq!(snap.mem_total, 16_437_400 * 1024);
+        assert_eq!(snap.mem_free, 7_008_356 * 1024);
+        assert_eq!(snap.mem_used, (16_437_400 - 7_008_356) * 1024);
+        assert_eq!(snap.swap_total, 9216 * 1024 * 1024);
+        assert_eq!(snap.swap_used, 52 * 1024 * 1024);
+        assert_eq!(snap.disk_total, 511_817_687_040);
+        assert_eq!(snap.disk_free, 306_659_274_752);
+        assert_eq!(snap.os_uptime_secs, Some(8131));
+
+        assert!(parse_windows_snapshot("bad").is_none());
     }
 }

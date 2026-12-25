@@ -155,12 +155,14 @@ pub enum TorrentSource {
 }
 
 /// Live progress snapshot emitted while downloading a torrent.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct TorrentProgress {
     pub downloaded: u64,
     pub total: Option<u64>,
     pub speed_bps: f64,
     pub eta_secs: Option<u64>,
+    /// Resolved torrent name once metadata is available (used to replace `"Fetching metadata..."`).
+    pub name: Option<String>,
 }
 
 /// Completed torrent output (single or multi-file).
@@ -471,6 +473,7 @@ impl TorrentEngine {
                         total,
                         speed_bps,
                         eta_secs,
+                        name: handle.name(),
                     })
                     .await;
                 }

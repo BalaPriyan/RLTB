@@ -119,6 +119,11 @@ fn video_mime_type(path: &Path) -> &'static str {
     }
 }
 
+/// Maximum custom thumbnail file size accepted for embedding (5 MiB).
+const MAX_THUMBNAIL_BYTES: u64 = 5 * 1024 * 1024;
+
+static FFPROBE_MISSING_LOGGED: std::sync::Once = std::sync::Once::new();
+
 /// Best-effort video metadata probe via `ffprobe`; falls back to `(0s, 0, 0)` if unavailable.
 async fn probe_video_meta(path: &Path) -> (Duration, i32, i32) {
     let mut cmd = tokio::process::Command::new("ffprobe");
@@ -138,12 +143,45 @@ async fn probe_video_meta(path: &Path) -> (Duration, i32, i32) {
     .kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await;
     let Ok(Ok(out)) = output else {
+        FFPROBE_MISSING_LOGGED.call_once(|| {
+            tracing::info!(
+                "ffprobe unavailable; video uploads will use default metadata (0s, 0x0)"
+            );
+        });
         return (Duration::ZERO, 0, 0);
     };
     if !out.status.success() {
         return (Duration::ZERO, 0, 0);
     }
     parse_ffprobe_kv(&String::from_utf8_lossy(&out.stdout))
+}
+
+async fn upload_thumbnail_best_effort(
+    client: &Client,
+    thumb_path: Option<&Path>,
+    secrets: &[String],
+) -> Option<grammers_client::media::Uploaded> {
+    let path = thumb_path?;
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_THUMBNAIL_BYTES {
+        return None;
+    }
+    let bytes = tokio::fs::read(path).await.ok()?;
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "thumb.jpg".to_owned());
+    let mut cursor = std::io::Cursor::new(&bytes);
+    match client.upload_stream(&mut cursor, bytes.len(), fname).await {
+        Ok(u) => Some(u),
+        Err(e) => {
+            tracing::warn!(
+                error = %redact_error(&e, secrets),
+                "failed to upload custom thumbnail; continuing without it"
+            );
+            None
+        }
+    }
 }
 
 fn parse_ffprobe_kv(text: &str) -> (Duration, i32, i32) {
@@ -203,6 +241,8 @@ pub struct UploadOptions {
     pub file_name: Option<String>,
     /// Optional fail-fast max single-file byte limit checked before opening/uploading.
     pub max_file_bytes: Option<u64>,
+    /// Optional local image path attached as Telegram thumbnail for videos/documents.
+    pub thumbnail_path: Option<std::path::PathBuf>,
 }
 
 /// Upload `path` to `peer` using `grammers` MTProto streaming with periodic progress
@@ -251,8 +291,41 @@ pub async fn upload_file_to_targets<F, Fut>(
     options: UploadOptions,
     cancelled: Arc<AtomicBool>,
     secrets: Arc<[String]>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(u64, Vec<Result<(), BotError>>), BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let (bytes, _, results) = upload_file_to_targets_with_id(
+        client,
+        primary_peer,
+        copy_peers,
+        path,
+        caption,
+        options,
+        cancelled,
+        secrets,
+        on_progress,
+    )
+    .await?;
+    Ok((bytes, results))
+}
+
+/// Same as [`upload_file_to_targets`], also returning the primary sent Telegram message ID
+/// so callers can build a direct `View in Dump` link.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_file_to_targets_with_id<F, Fut>(
+    client: &Client,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    path: &Path,
+    caption: &str,
+    options: UploadOptions,
+    cancelled: Arc<AtomicBool>,
+    secrets: Arc<[String]>,
+    mut on_progress: F,
+) -> Result<(u64, Option<i32>, Vec<Result<(), BotError>>), BotError>
 where
     F: FnMut(UploadProgress) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
@@ -347,12 +420,18 @@ where
     }
 
     let upload_kind = choose_upload_kind(path, options.as_document);
+    let thumb = if matches!(upload_kind, UploadKind::Video | UploadKind::File) {
+        upload_thumbnail_best_effort(client, options.thumbnail_path.as_deref(), &secrets).await
+    } else {
+        None
+    };
     let mut msg = InputMessage::new().text(caption).link_preview(false);
     msg = match upload_kind {
         UploadKind::Photo => msg.photo(uploaded),
         UploadKind::Video => {
             let (duration, w, h) = probe_video_meta(path).await;
-            msg.mime_type(video_mime_type(path))
+            let mut m = msg
+                .mime_type(video_mime_type(path))
                 .document(uploaded)
                 .attribute(Attribute::Video {
                     round_message: false,
@@ -360,9 +439,19 @@ where
                     duration,
                     w,
                     h,
-                })
+                });
+            if let Some(t) = thumb {
+                m = m.thumbnail(t);
+            }
+            m
         }
-        UploadKind::File => msg.file(uploaded),
+        UploadKind::File => {
+            let mut m = msg.file(uploaded);
+            if let Some(t) = thumb {
+                m = m.thumbnail(t);
+            }
+            m
+        }
     };
 
     let sent_msg = client.send_message(primary_peer, msg).await.map_err(|e| {
@@ -371,6 +460,7 @@ where
             redact_error(&e, &secrets)
         ))
     })?;
+    let primary_msg_id = Some(sent_msg.id());
 
     let mut copy_results = Vec::with_capacity(copy_peers.len());
     if !copy_peers.is_empty() {
@@ -396,7 +486,7 @@ where
         }
     }
 
-    Ok((total_u64, copy_results))
+    Ok((total_u64, primary_msg_id, copy_results))
 }
 
 /// Maximum items allowed in a single Telegram media album.
@@ -409,6 +499,7 @@ pub struct AlbumItem {
     pub file_name: Option<String>,
     pub as_document: bool,
     pub max_file_bytes: Option<u64>,
+    pub thumbnail_path: Option<std::path::PathBuf>,
 }
 
 /// Upload a batch of files (up to `10` per Telegram album) once to `primary_peer` via
@@ -423,8 +514,36 @@ pub async fn upload_media_group_to_targets<F, Fut>(
     items: &[AlbumItem],
     cancelled: Arc<AtomicBool>,
     secrets: Arc<[String]>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(u64, Vec<Result<(), BotError>>), BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let (bytes, _, results) = upload_media_group_to_targets_with_id(
+        client,
+        primary_peer,
+        copy_peers,
+        items,
+        cancelled,
+        secrets,
+        on_progress,
+    )
+    .await?;
+    Ok((bytes, results))
+}
+
+/// Same as [`upload_media_group_to_targets`], also returning the first sent message ID.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_media_group_to_targets_with_id<F, Fut>(
+    client: &Client,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    items: &[AlbumItem],
+    cancelled: Arc<AtomicBool>,
+    secrets: Arc<[String]>,
+    mut on_progress: F,
+) -> Result<(u64, Option<i32>, Vec<Result<(), BotError>>), BotError>
 where
     F: FnMut(UploadProgress) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
@@ -432,7 +551,7 @@ where
     use grammers_client::media::InputMedia;
 
     if items.is_empty() {
-        return Ok((0, Vec::new()));
+        return Ok((0, None, Vec::new()));
     }
     let mut total_all = 0u64;
     let mut sizes = Vec::with_capacity(items.len());
@@ -553,12 +672,19 @@ where
         uploaded_base.store(uploaded_so_far, Ordering::Relaxed);
         cur_item_counter.read().await.store(0, Ordering::Relaxed);
 
+        let kind = choose_upload_kind(&item.path, item.as_document);
+        let thumb = if matches!(kind, UploadKind::Video | UploadKind::File) {
+            upload_thumbnail_best_effort(client, item.thumbnail_path.as_deref(), &secrets).await
+        } else {
+            None
+        };
         let mut im = InputMedia::new().caption(&item.caption);
-        im = match choose_upload_kind(&item.path, item.as_document) {
+        im = match kind {
             UploadKind::Photo => im.photo(uploaded),
             UploadKind::Video => {
                 let (duration, w, h) = probe_video_meta(&item.path).await;
-                im.mime_type(video_mime_type(&item.path))
+                let mut m = im
+                    .mime_type(video_mime_type(&item.path))
                     .document(uploaded)
                     .attribute(Attribute::Video {
                         round_message: false,
@@ -566,9 +692,19 @@ where
                         duration,
                         w,
                         h,
-                    })
+                    });
+                if let Some(t) = thumb {
+                    m = m.thumbnail(t);
+                }
+                m
             }
-            UploadKind::File => im.file(uploaded),
+            UploadKind::File => {
+                let mut m = im.file(uploaded);
+                if let Some(t) = thumb {
+                    m = m.thumbnail(t);
+                }
+                m
+            }
         };
         album_medias.push(im);
     }
@@ -585,6 +721,7 @@ where
                 redact_error(&e, &secrets)
             ))
         })?;
+    let primary_msg_id = sent_msgs.iter().flatten().next().map(|m| m.id());
 
     let mut copy_results = Vec::with_capacity(copy_peers.len());
     if !copy_peers.is_empty() {
@@ -619,7 +756,7 @@ where
         }
     }
 
-    Ok((total_all, copy_results))
+    Ok((total_all, primary_msg_id, copy_results))
 }
 
 #[cfg(test)]

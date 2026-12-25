@@ -34,8 +34,8 @@ use mltb_scheduler::{TaskRecord, TaskStatus};
 use mltb_security::redact_error;
 use mltb_telegram::html_message;
 use mltb_uploader::telegram::{
-    AlbumItem, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error, upload_file_to_targets,
-    upload_media_group_to_targets,
+    AlbumItem, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error,
+    upload_file_to_targets_with_id, upload_media_group_to_targets_with_id,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
@@ -46,12 +46,27 @@ use crate::settings_store::SettingsStore;
 use crate::status_ui::StatusUi;
 use crate::transfer_opts::{
     DiskTracker, QueueLimits, RESERVE_UNKNOWN_TASK_BYTES, apply_name_substitute, apply_prefix,
-    check_upload_capability, dm_start_markup, ensure_dm_started, is_extension_allowed,
-    peak_disk_bytes_for_files, resolve_upload_targets, split_file_if_needed_with_progress,
+    check_upload_capability, completion_markup, dm_start_markup, dump_message_link,
+    ensure_dm_started, is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption,
+    resolve_upload_targets, split_file_if_needed_with_progress,
 };
 
 const DOWNLOAD_ROOT: &str = "downloads";
 const MAX_BULK_LINKS: usize = 100;
+const TG_DL_CHUNK_BYTES: i32 = 512 * 1024;
+const TG_DL_MAX_TRANSIENT_RETRIES: usize = 8;
+
+/// Return `true` for temporary MTProto/socket disconnects that usually recover in seconds.
+pub(crate) fn is_transient_mtproto_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("os error 10051")
+        || lower.contains("unreachable network")
+        || lower.contains("senderpoolrunner was dropped")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("timed out")
+        || lower.contains("unexpected eof")
+}
 
 /// Parsed arguments for `/leech <url|magnet> [flags...]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -463,29 +478,28 @@ impl LeechManager {
             }
             if links.is_empty() {
                 let _ = message
-                    .reply(html_message(
-                        "No valid links found for bulk mode. Reply to a multi-line link message or <code>.txt</code> file with <code>/leech -b [start:end]</code>.",
-                    ))
+                    .reply(html_message(ui().get("leech.bulk_empty")))
                     .await;
                 return;
             }
             let Some(dm_peer) = ensure_dm_started(&message, &self.settings_store).await else {
                 return;
             };
-            let notice = format!(
-                "📦 Queued <b>{}</b> bulk leech task(s). Files will be sent to your DM{}. Track them in /status.",
-                links.len(),
-                if self
-                    .settings_store
-                    .effective_for_user(message.sender_id().and_then(|id| id.bot_api_dialog_id()))
-                    .await
-                    .leech_dump_chat
-                    != 0
-                {
-                    " and Leech Dump"
-                } else {
-                    ""
-                }
+            let count_s = links.len().to_string();
+            let dump_suffix = if self
+                .settings_store
+                .effective_for_user(message.sender_id().and_then(|id| id.bot_api_dialog_id()))
+                .await
+                .leech_dump_chat
+                != 0
+            {
+                ui().get("leech.bulk_dump_suffix")
+            } else {
+                ""
+            };
+            let notice = ui().render(
+                "leech.bulk_queued",
+                &[("count", &count_s), ("dump_suffix", dump_suffix)],
             );
             let _ = message.reply(html_message(&notice)).await;
             for (idx, link) in links.into_iter().enumerate() {
@@ -616,7 +630,7 @@ impl LeechManager {
                     .unwrap_or_else(|_| "sftp_file".to_owned()),
                 LeechBackend::TorrentUrl => {
                     if is_magnet(&raw_url) {
-                        "magnet-torrent".to_owned()
+                        ui().get("leech.fetching_metadata").to_owned()
                     } else {
                         mltb_downloader::http::filename_from_url(&raw_url)
                             .unwrap_or_else(|| "torrent".to_owned())
@@ -953,6 +967,7 @@ impl LeechManager {
                     let pre_free = mltb_telemetry::SystemStats::quick_status().await.disk_free;
                     let pre_guard = Arc::clone(&disk_guard);
                     let pre_split = effective.leech_split_size;
+                    let name_updated = Arc::new(AtomicBool::new(false));
                     match self
                         .torrent_engine
                         .download_checked(
@@ -976,7 +991,15 @@ impl LeechManager {
                             move |p| {
                                 let tasks = Arc::clone(&prog_tasks);
                                 let ui = Arc::clone(&prog_ui);
+                                let name_flag = Arc::clone(&name_updated);
                                 async move {
+                                    if !name_flag.load(Ordering::Relaxed)
+                                        && let Some(resolved_name) = p.name
+                                        && !resolved_name.is_empty()
+                                    {
+                                        name_flag.store(true, Ordering::Relaxed);
+                                        tasks.set_name(task_id, resolved_name).await;
+                                    }
                                     tasks
                                         .update_progress(
                                             task_id,
@@ -1160,8 +1183,10 @@ impl LeechManager {
                             return;
                         }
                     };
-                    let mut stream = client.iter_download(&media);
+                    let mut stream = client.iter_download(&media).chunk_size(TG_DL_CHUNK_BYTES);
                     let mut done = 0u64;
+                    let mut chunks_done = 0i32;
+                    let mut transient_retries = 0usize;
                     let started = Instant::now();
                     let mut last_emit = Instant::now();
                     loop {
@@ -1180,6 +1205,7 @@ impl LeechManager {
                         }
                         match stream.next().await {
                             Ok(Some(chunk)) => {
+                                transient_retries = 0;
                                 if let Err(err) = file.write_all(&chunk).await {
                                     self.finish_error(
                                         &message,
@@ -1192,6 +1218,7 @@ impl LeechManager {
                                     .await;
                                     return;
                                 }
+                                chunks_done = chunks_done.saturating_add(1);
                                 done = done.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
                                 if last_emit.elapsed() >= std::time::Duration::from_millis(500) {
                                     let speed =
@@ -1213,6 +1240,25 @@ impl LeechManager {
                             Ok(None) => break,
                             Err(err) => {
                                 let clean = redact_error(&err, &task_secrets);
+                                if is_transient_mtproto_error(&clean)
+                                    && transient_retries < TG_DL_MAX_TRANSIENT_RETRIES
+                                    && !cancelled.load(Ordering::Relaxed)
+                                {
+                                    transient_retries += 1;
+                                    warn!(
+                                        task_id,
+                                        attempt = transient_retries,
+                                        chunks_done,
+                                        error = %clean,
+                                        "transient MTProto drop during download; resuming from chunk offset"
+                                    );
+                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                    stream = client
+                                        .iter_download(&media)
+                                        .chunk_size(TG_DL_CHUNK_BYTES)
+                                        .skip_chunks(chunks_done);
+                                    continue;
+                                }
                                 self.finish_error(
                                     &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
                                 )
@@ -1373,6 +1419,7 @@ impl LeechManager {
 
         let total_parts = upload_queue.len();
         let mut uploaded_bytes = 0u64;
+        let mut first_dump_msg_id: Option<i32> = None;
         let mut upload_err: Option<String> = None;
         let mut dm_unreachable = false;
         let mut dm_copy_err: Option<String> = None;
@@ -1392,10 +1439,12 @@ impl LeechManager {
                     .await
                     .map(|m| m.len())
                     .unwrap_or(0);
-                let caption = format!(
-                    "{final_name} ({}/{total_parts})\nSize: {}",
+                let caption = render_leech_caption(
+                    &effective.leech_caption,
+                    &final_name,
+                    &format_bytes(part_size),
                     idx + 1,
-                    format_bytes(part_size)
+                    total_parts,
                 );
                 album_items.push(AlbumItem {
                     path: part_path.clone(),
@@ -1404,12 +1453,13 @@ impl LeechManager {
                     // Raw byte-split chunks must always upload as documents so Telegram never re-compresses them.
                     as_document: effective.as_document || *was_split,
                     max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                    thumbnail_path: effective.thumbnail_path.clone(),
                 });
             }
             for chunk in album_items.chunks(MAX_ALBUM_ITEMS) {
                 let up_tasks = Arc::clone(&self.status_ui.tasks);
                 let up_ui = Arc::clone(&self.status_ui);
-                match upload_media_group_to_targets(
+                match upload_media_group_to_targets_with_id(
                     &client,
                     primary_peer,
                     copy_peers,
@@ -1435,7 +1485,10 @@ impl LeechManager {
                 )
                 .await
                 {
-                    Ok((n, copy_results)) => {
+                    Ok((n, msg_id, copy_results)) => {
+                        if first_dump_msg_id.is_none() {
+                            first_dump_msg_id = msg_id;
+                        }
                         uploaded_bytes = uploaded_bytes.saturating_add(n);
                         // Reclaim disk immediately as each album batch finishes uploading.
                         for item in chunk {
@@ -1480,15 +1533,13 @@ impl LeechManager {
                     .await
                     .map(|m| m.len())
                     .unwrap_or(0);
-                let caption = if total_parts > 1 {
-                    format!(
-                        "{final_name} ({}/{total_parts})\nSize: {}",
-                        idx + 1,
-                        format_bytes(part_size)
-                    )
-                } else {
-                    format!("{final_name}\nSize: {}", format_bytes(part_size))
-                };
+                let caption = render_leech_caption(
+                    &effective.leech_caption,
+                    &final_name,
+                    &format_bytes(part_size),
+                    idx + 1,
+                    total_parts,
+                );
                 let up_tasks = Arc::clone(&self.status_ui.tasks);
                 let up_ui = Arc::clone(&self.status_ui);
                 let opts = UploadOptions {
@@ -1496,8 +1547,9 @@ impl LeechManager {
                     as_document: effective.as_document || *was_split,
                     file_name: Some(final_name),
                     max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                    thumbnail_path: effective.thumbnail_path.clone(),
                 };
-                match upload_file_to_targets(
+                match upload_file_to_targets_with_id(
                     &client,
                     primary_peer,
                     copy_peers,
@@ -1525,7 +1577,10 @@ impl LeechManager {
                 )
                 .await
                 {
-                    Ok((n, copy_results)) => {
+                    Ok((n, msg_id, copy_results)) => {
+                        if first_dump_msg_id.is_none() {
+                            first_dump_msg_id = msg_id;
+                        }
                         uploaded_bytes = uploaded_bytes.saturating_add(n);
                         // Reclaim disk immediately as each split part finishes uploading (vital for 200 GB+).
                         let _ = tokio::fs::remove_file(part_path).await;
@@ -1585,46 +1640,61 @@ impl LeechManager {
         match upload_err {
             None => {
                 let warn_line = if html_warning {
-                    "\n<i>Note: Server returned text/html — if this is a share/video page, try /ytdl or a direct download URL.</i>"
+                    ui().get("leech.html_warning")
                 } else {
                     ""
                 };
                 let sent_to = match (has_dump_target, dm_copy_err.is_some()) {
-                    (true, false) => "Leech Dump + your DM",
-                    (true, true) => "Leech Dump (could not deliver to your DM)",
-                    (false, _) => "your DM",
+                    (true, false) => ui().get("leech.sent_both"),
+                    (true, true) => ui().get("leech.sent_dump_only"),
+                    (false, _) => ui().get("leech.sent_dm"),
                 };
-                let text = format!(
-                    "<b>{}</b>\n<b>Size:</b> {}\n<b>Engine:</b> <code>{}</code>\n<b>Total Files:</b> {total_parts}\n<b>Sent to:</b> {sent_to}{warn_line}",
-                    escape_html(&display_name),
-                    format_bytes(uploaded_bytes),
-                    escape_html(&engine_badge),
+                let size_s = format_bytes(uploaded_bytes);
+                let files_s = total_parts.to_string();
+                let text = ui().render(
+                    "leech.summary",
+                    &[
+                        ("name", &escape_html(&display_name)),
+                        ("size", &size_s),
+                        ("engine", &escape_html(&engine_badge)),
+                        ("files", &files_s),
+                        ("sent_to", sent_to),
+                        ("warn_line", warn_line),
+                    ],
                 );
-                let bot_username = self.settings_store.bot_username().await;
-                let msg = if chat_id < 0 || dm_unreachable {
-                    let label = if dm_unreachable {
-                        "Start Bot in DM"
-                    } else {
-                        "Open Bot DM"
-                    };
-                    match dm_start_markup(&bot_username, label) {
-                        Some(m) => html_message(&text).reply_markup(m),
-                        None => html_message(&text),
-                    }
+                let dump_link = if has_dump_target {
+                    first_dump_msg_id
+                        .and_then(|id| dump_message_link(effective.leech_dump_chat, id))
                 } else {
-                    html_message(&text)
+                    None
+                };
+                let bot_username = self.settings_store.bot_username().await;
+                let dm_label = if dm_unreachable {
+                    ui().get("buttons.start_bot_dm")
+                } else {
+                    ui().get("buttons.open_bot_dm")
+                };
+                let include_dm = chat_id < 0 || dm_unreachable;
+                let msg = match completion_markup(
+                    dump_link.as_deref(),
+                    &bot_username,
+                    include_dm,
+                    dm_label,
+                ) {
+                    Some(m) => html_message(&text).reply_markup(m),
+                    None => html_message(&text),
                 };
                 let _ = message.reply(msg).await;
             }
             Some(clean) => {
                 let bot_username = self.settings_store.bot_username().await;
                 let text = if dm_unreachable {
-                    "Could not send file(s) to your DM (start or unblock the bot in DM, then retry). Files are never uploaded in groups.".to_owned()
+                    ui().get("dm.unreachable_error").to_owned()
                 } else {
                     ui().render("common.error_prefix", &[("error", &escape_html(&clean))])
                 };
                 let msg = if dm_unreachable {
-                    match dm_start_markup(&bot_username, "Start Bot in DM") {
+                    match dm_start_markup(&bot_username, ui().get("buttons.start_bot_dm")) {
                         Some(m) => html_message(&text).reply_markup(m),
                         None => html_message(&text),
                     }
@@ -1669,7 +1739,19 @@ impl LeechManager {
             warn!(link = %link, error = %rm_err, "failed to remove failed leech task from MongoDB");
         }
         let text = ui().render("common.error_prefix", &[("error", &escape_html(err))]);
-        let _ = cmd_msg.reply(html_message(&text)).await;
+        for attempt in 0..5 {
+            match cmd_msg.reply(html_message(&text)).await {
+                Ok(_) => break,
+                Err(send_err) => {
+                    let s = redact_error(&send_err, &self.secrets);
+                    if !is_transient_mtproto_error(&s) || attempt == 4 {
+                        warn!(task_id, chat_id, error = %s, "failed to send leech error notice");
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        }
         self.status_ui.cleanup_if_empty(chat_id).await;
         self.status_ui.update_status(chat_id, true).await;
     }

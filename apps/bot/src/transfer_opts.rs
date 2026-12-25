@@ -55,7 +55,7 @@ pub async fn ensure_dm_started(message: &GrMessage, settings: &SettingsStore) ->
     let Some(uid) = message.sender_id().and_then(|id| id.bot_api_dialog_id()) else {
         let _ = message
             .reply(html_message(
-                "Please run this command as a regular user (or in bot DM) so I can send your file(s) privately.",
+                mltb_core::ui().get("dm.group_sender_required"),
             ))
             .await;
         return None;
@@ -63,8 +63,9 @@ pub async fn ensure_dm_started(message: &GrMessage, settings: &SettingsStore) ->
 
     if !settings.is_dm_started(uid).await {
         let bot_username = settings.bot_username().await;
-        let text = "Please start me in DM first so I can send your file(s) there (files are never uploaded in groups). Then send your command again.";
-        let msg = if let Some(markup) = dm_start_markup(&bot_username, "Start Bot in DM") {
+        let text = mltb_core::ui().get("dm.start_required");
+        let label = mltb_core::ui().get("buttons.start_bot_dm");
+        let msg = if let Some(markup) = dm_start_markup(&bot_username, label) {
             html_message(text).reply_markup(markup)
         } else {
             html_message(text)
@@ -76,8 +77,9 @@ pub async fn ensure_dm_started(message: &GrMessage, settings: &SettingsStore) ->
     let dm_peer = settings.dm_peer(uid).await;
     if dm_peer.is_none() {
         let bot_username = settings.bot_username().await;
-        let text = "Could not resolve your DM chat. Please start me in DM and try again.";
-        let msg = if let Some(markup) = dm_start_markup(&bot_username, "Start Bot in DM") {
+        let text = mltb_core::ui().get("dm.resolve_failed");
+        let label = mltb_core::ui().get("buttons.start_bot_dm");
+        let msg = if let Some(markup) = dm_start_markup(&bot_username, label) {
             html_message(text).reply_markup(markup)
         } else {
             html_message(text)
@@ -85,6 +87,83 @@ pub async fn ensure_dm_started(message: &GrMessage, settings: &SettingsStore) ->
         let _ = message.reply(msg).await;
     }
     dm_peer
+}
+
+/// Build a direct Telegram message link for a supergroup/channel dump message.
+#[must_use]
+pub fn dump_message_link(dump_chat_id: i64, msg_id: i32) -> Option<String> {
+    const SUPERGROUP_OFFSET: i64 = -1_000_000_000_000;
+    if dump_chat_id < SUPERGROUP_OFFSET && msg_id > 0 {
+        let internal_id = (-dump_chat_id) - 1_000_000_000_000;
+        Some(format!("https://t.me/c/{internal_id}/{msg_id}"))
+    } else {
+        None
+    }
+}
+
+/// Path where a user's optional custom thumbnail is stored (`private_files/thumb_<uid>.jpg`).
+#[must_use]
+pub fn user_thumbnail_path(user_id: i64) -> PathBuf {
+    PathBuf::from("private_files").join(format!("thumb_{user_id}.jpg"))
+}
+
+/// Build an inline keyboard containing an optional `View in Dump` button and DM button.
+#[must_use]
+pub fn completion_markup(
+    dump_url: Option<&str>,
+    bot_username: &str,
+    include_dm_btn: bool,
+    dm_label: &str,
+) -> Option<ReplyMarkup> {
+    let mut bm = ButtonMaker::new();
+    let mut count = 0usize;
+    if let Some(url) = dump_url {
+        bm.url_button(
+            mltb_core::ui().get("buttons.view_in_dump"),
+            url.to_owned(),
+            ButtonPosition::Body,
+        );
+        count += 1;
+    }
+    let user = bot_username.trim().trim_start_matches('@');
+    if include_dm_btn && !user.is_empty() {
+        bm.url_button(
+            dm_label.to_owned(),
+            format!("https://t.me/{user}?start=start"),
+            ButtonPosition::Body,
+        );
+        count += 1;
+    }
+    if count == 0 {
+        None
+    } else {
+        Some(bm.build_menu(2, 1, 1))
+    }
+}
+
+/// Render a custom `LEECH_CAPTION` template (`{filename}`, `{size}`, `{part}`, `{parts}`)
+/// or return the default caption when `template` is blank.
+#[must_use]
+pub fn render_leech_caption(
+    template: &str,
+    filename: &str,
+    size_text: &str,
+    part: usize,
+    total_parts: usize,
+) -> String {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return if total_parts > 1 {
+            format!("{filename} ({part}/{total_parts})\nSize: {size_text}")
+        } else {
+            format!("{filename}\nSize: {size_text}")
+        };
+    }
+    trimmed
+        .replace("{filename}", filename)
+        .replace("{size}", size_text)
+        .replace("{part}", &part.to_string())
+        .replace("{parts}", &total_parts.to_string())
 }
 
 /// Compute deduplicated upload target peers: `leech_dump_chat` (first, if configured & resolved
@@ -315,6 +394,8 @@ pub struct TransferSettings {
     pub as_document: bool,
     pub media_group: bool,
     pub leech_filename_prefix: String,
+    pub leech_caption: String,
+    pub thumbnail_path: Option<PathBuf>,
     pub leech_dump_chat: i64,
     pub leech_split_size: u64,
     pub equal_splits: bool,
@@ -837,6 +918,33 @@ mod tests {
         );
         assert_eq!(apply_prefix("video.mp4", "[BOT] "), "[BOT] video.mp4");
         assert_eq!(apply_prefix("video.mp4", ""), "video.mp4");
+    }
+
+    #[test]
+    fn renders_custom_leech_caption_and_dump_link() {
+        assert_eq!(
+            render_leech_caption("", "movie.mkv", "1.00GB", 1, 1),
+            "movie.mkv\nSize: 1.00GB"
+        );
+        assert_eq!(
+            render_leech_caption("", "movie.part002.mkv", "1.00GB", 2, 3),
+            "movie.part002.mkv (2/3)\nSize: 1.00GB"
+        );
+        assert_eq!(
+            render_leech_caption(
+                "[{part}/{parts}] {filename} ({size})",
+                "movie.mkv",
+                "1.50GB",
+                2,
+                4
+            ),
+            "[2/4] movie.mkv (1.50GB)"
+        );
+        assert_eq!(
+            dump_message_link(-1_001_234_567_890, 77).as_deref(),
+            Some("https://t.me/c/1234567890/77")
+        );
+        assert_eq!(dump_message_link(6501090288, 77), None);
     }
 
     #[test]

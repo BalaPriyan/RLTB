@@ -337,7 +337,7 @@ pub async fn handle_log_display_callback(
     }
 
     let redacted = redact_error(&raw, secrets);
-    let tail = tail_utf8(&redacted, 3400);
+    let tail = tail_utf8(&redacted, 3400).trim_end();
     let safe_path = escape_html(log_file);
     let safe_tail = escape_html(tail);
     let text = tpl.render(

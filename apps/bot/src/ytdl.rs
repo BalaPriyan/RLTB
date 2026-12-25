@@ -25,8 +25,8 @@ use mltb_scheduler::{TaskRecord, TaskStatus};
 use mltb_security::redact_error;
 use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
 use mltb_uploader::telegram::{
-    AlbumItem, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error, upload_file_to_targets,
-    upload_media_group_to_targets,
+    AlbumItem, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error,
+    upload_file_to_targets_with_id, upload_media_group_to_targets_with_id,
 };
 use rdlp::Extracted;
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -37,8 +37,9 @@ use crate::help_ui;
 use crate::settings_store::SettingsStore;
 use crate::transfer_opts::{
     DiskTracker, QueueLimits, RESERVE_UNKNOWN_TASK_BYTES, apply_name_substitute, apply_prefix,
-    check_upload_capability, dm_start_markup, ensure_dm_started, is_extension_allowed,
-    peak_disk_bytes_for_files, resolve_upload_targets, split_file_if_needed_with_progress,
+    check_upload_capability, completion_markup, dm_start_markup, dump_message_link,
+    ensure_dm_started, is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption,
+    resolve_upload_targets, split_file_if_needed_with_progress,
 };
 
 /// Maximum number of concurrent cached format-selection menus.
@@ -1126,6 +1127,7 @@ impl YtdlManager {
 
         let total_parts = parts.len();
         let mut uploaded_bytes = 0u64;
+        let mut first_dump_msg_id: Option<i32> = None;
         let mut upload_err: Option<String> = None;
         let mut dm_unreachable = false;
         let mut dm_copy_err: Option<String> = None;
@@ -1146,27 +1148,38 @@ impl YtdlManager {
                     .unwrap_or(downloaded.file_size);
                 let size_str = format_bytes(part_size);
                 let part_label = format!("{display_title} ({}/{total_parts})", idx + 1);
-                let caption = tpl.render(
-                    "ytdl.upload_caption",
-                    &[
-                        ("title", &part_label),
-                        ("size", &size_str),
-                        ("format", &qual),
-                    ],
-                );
+                let caption = if !effective_settings.leech_caption.trim().is_empty() {
+                    render_leech_caption(
+                        &effective_settings.leech_caption,
+                        &final_name,
+                        &size_str,
+                        idx + 1,
+                        total_parts,
+                    )
+                } else {
+                    tpl.render(
+                        "ytdl.upload_caption",
+                        &[
+                            ("title", &part_label),
+                            ("size", &size_str),
+                            ("format", &qual),
+                        ],
+                    )
+                };
                 album_items.push(AlbumItem {
                     path: part_path.clone(),
                     caption,
                     file_name: Some(final_name),
                     as_document: effective_settings.as_document || was_split,
                     max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                    thumbnail_path: effective_settings.thumbnail_path.clone(),
                 });
             }
             for chunk in album_items.chunks(MAX_ALBUM_ITEMS) {
                 let up_tasks = Arc::clone(&self.status_ui.tasks);
                 let up_status_ui = Arc::clone(&self.status_ui);
                 let up_cancelled = Arc::clone(&cancelled);
-                match upload_media_group_to_targets(
+                match upload_media_group_to_targets_with_id(
                     &client,
                     primary_peer,
                     copy_peers,
@@ -1192,7 +1205,10 @@ impl YtdlManager {
                 )
                 .await
                 {
-                    Ok((n, copy_results)) => {
+                    Ok((n, msg_id, copy_results)) => {
+                        if first_dump_msg_id.is_none() {
+                            first_dump_msg_id = msg_id;
+                        }
                         uploaded_bytes = uploaded_bytes.saturating_add(n);
                         for item in chunk {
                             let _ = tokio::fs::remove_file(&item.path).await;
@@ -1242,14 +1258,24 @@ impl YtdlManager {
                 } else {
                     display_title.clone()
                 };
-                let caption = tpl.render(
-                    "ytdl.upload_caption",
-                    &[
-                        ("title", &part_label),
-                        ("size", &size_str),
-                        ("format", &qual),
-                    ],
-                );
+                let caption = if !effective_settings.leech_caption.trim().is_empty() {
+                    render_leech_caption(
+                        &effective_settings.leech_caption,
+                        &final_name,
+                        &size_str,
+                        idx + 1,
+                        total_parts,
+                    )
+                } else {
+                    tpl.render(
+                        "ytdl.upload_caption",
+                        &[
+                            ("title", &part_label),
+                            ("size", &size_str),
+                            ("format", &qual),
+                        ],
+                    )
+                };
                 let up_tasks = Arc::clone(&self.status_ui.tasks);
                 let up_status_ui = Arc::clone(&self.status_ui);
                 let up_cancelled = Arc::clone(&cancelled);
@@ -1257,8 +1283,9 @@ impl YtdlManager {
                     as_document: effective_settings.as_document || was_split,
                     file_name: Some(final_name),
                     max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                    thumbnail_path: effective_settings.thumbnail_path.clone(),
                 };
-                match upload_file_to_targets(
+                match upload_file_to_targets_with_id(
                     &client,
                     primary_peer,
                     copy_peers,
@@ -1286,7 +1313,10 @@ impl YtdlManager {
                 )
                 .await
                 {
-                    Ok((n, copy_results)) => {
+                    Ok((n, msg_id, copy_results)) => {
+                        if first_dump_msg_id.is_none() {
+                            first_dump_msg_id = msg_id;
+                        }
                         uploaded_bytes = uploaded_bytes.saturating_add(n);
                         let _ = tokio::fs::remove_file(part_path).await;
                         if has_dump_target && let Some(Err(err)) = copy_results.first() {
@@ -1336,9 +1366,9 @@ impl YtdlManager {
                 let safe_title = escape_html(&display_title);
                 let safe_qual = escape_html(&qual);
                 let sent_to = match (has_dump_target, dm_copy_err.is_some()) {
-                    (true, false) => "Leech Dump + your DM",
-                    (true, true) => "Leech Dump (could not deliver to your DM)",
-                    (false, _) => "your DM",
+                    (true, false) => tpl.get("leech.sent_both"),
+                    (true, true) => tpl.get("leech.sent_dump_only"),
+                    (false, _) => tpl.get("leech.sent_dm"),
                 };
                 let text = format!(
                     "{}\n<b>Sent to:</b> {sent_to}",
@@ -1351,32 +1381,40 @@ impl YtdlManager {
                         ],
                     )
                 );
-                let bot_username = self.settings_store.bot_username().await;
-                let msg = if chat_id < 0 || dm_unreachable {
-                    let label = if dm_unreachable {
-                        "Start Bot in DM"
-                    } else {
-                        "Open Bot DM"
-                    };
-                    match dm_start_markup(&bot_username, label) {
-                        Some(m) => html_message(&text).reply_markup(m),
-                        None => html_message(&text),
-                    }
+                let dump_link = if has_dump_target {
+                    first_dump_msg_id
+                        .and_then(|id| dump_message_link(effective_settings.leech_dump_chat, id))
                 } else {
-                    html_message(&text)
+                    None
+                };
+                let bot_username = self.settings_store.bot_username().await;
+                let dm_label = if dm_unreachable {
+                    tpl.get("buttons.start_bot_dm")
+                } else {
+                    tpl.get("buttons.open_bot_dm")
+                };
+                let include_dm = chat_id < 0 || dm_unreachable;
+                let msg = match completion_markup(
+                    dump_link.as_deref(),
+                    &bot_username,
+                    include_dm,
+                    dm_label,
+                ) {
+                    Some(m) => html_message(&text).reply_markup(m),
+                    None => html_message(&text),
                 };
                 let _ = cmd_msg.reply(msg).await;
             }
             Some(clean) => {
                 let bot_username = self.settings_store.bot_username().await;
                 let text = if dm_unreachable {
-                    "Could not send file(s) to your DM (start or unblock the bot in DM, then retry). Files are never uploaded in groups.".to_owned()
+                    tpl.get("dm.unreachable_error").to_owned()
                 } else {
                     let safe_err = escape_html(&clean);
                     tpl.render("common.error_prefix", &[("error", &safe_err)])
                 };
                 let msg = if dm_unreachable {
-                    match dm_start_markup(&bot_username, "Start Bot in DM") {
+                    match dm_start_markup(&bot_username, tpl.get("buttons.start_bot_dm")) {
                         Some(m) => html_message(&text).reply_markup(m),
                         None => html_message(&text),
                     }
@@ -1419,7 +1457,19 @@ impl YtdlManager {
         }
         let safe_err = escape_html(err);
         let text = ui().render("common.error_prefix", &[("error", &safe_err)]);
-        let _ = cmd_msg.reply(html_message(&text)).await;
+        for attempt in 0..5 {
+            match cmd_msg.reply(html_message(&text)).await {
+                Ok(_) => break,
+                Err(send_err) => {
+                    let s = redact_error(&send_err, &self.secrets);
+                    if !crate::leech::is_transient_mtproto_error(&s) || attempt == 4 {
+                        warn!(task_id, chat_id, error = %s, "failed to send ytdl error notice");
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+            }
+        }
         self.status_ui.cleanup_if_empty(chat_id).await;
         self.status_ui.update_status(chat_id, true).await;
     }

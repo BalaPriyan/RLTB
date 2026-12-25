@@ -284,7 +284,42 @@ pub fn parse_html_entities(input: &str) -> (String, Vec<tl::enums::MessageEntity
         push_text(&mut out, &mut utf16_len, rest);
     }
 
-    (out, entities)
+    // Telegram strips trailing whitespace from messages.sendMessage text, which can trigger
+    // RPC 400 ENTITY_BOUNDS_INVALID when an entity (like <pre>...line\r\n</pre>) covers it.
+    let trimmed_end_utf16 = out.trim_end().encode_utf16().count() as i32;
+    let plain = out.trim_end().to_owned();
+    let entities = clamp_entities_to_len(entities, trimmed_end_utf16);
+
+    (plain, entities)
+}
+
+fn clamp_entities_to_len(
+    entities: Vec<tl::enums::MessageEntity>,
+    max_utf16: i32,
+) -> Vec<tl::enums::MessageEntity> {
+    entities
+        .into_iter()
+        .filter_map(|mut ent| {
+            let (offset, length) = match &mut ent {
+                tl::enums::MessageEntity::Bold(e) => (&mut e.offset, &mut e.length),
+                tl::enums::MessageEntity::Italic(e) => (&mut e.offset, &mut e.length),
+                tl::enums::MessageEntity::Underline(e) => (&mut e.offset, &mut e.length),
+                tl::enums::MessageEntity::Strike(e) => (&mut e.offset, &mut e.length),
+                tl::enums::MessageEntity::Code(e) => (&mut e.offset, &mut e.length),
+                tl::enums::MessageEntity::Pre(e) => (&mut e.offset, &mut e.length),
+                tl::enums::MessageEntity::TextUrl(e) => (&mut e.offset, &mut e.length),
+                _ => return Some(ent),
+            };
+            if *offset >= max_utf16 || *length <= 0 {
+                return None;
+            }
+            let avail = max_utf16 - *offset;
+            if *length > avail {
+                *length = avail;
+            }
+            Some(ent)
+        })
+        .collect()
 }
 
 /// Build a Telegram [`InputMessage`] with parsed HTML entities and disabled link previews.
@@ -340,5 +375,20 @@ mod tests {
         let (plain, ents) = parse_html_entities("Usage: /ytdl <url>");
         assert_eq!(plain, "Usage: /ytdl <url>");
         assert!(ents.is_empty());
+    }
+
+    #[test]
+    fn clamps_entities_covering_trailing_crlf() {
+        let (plain, ents) = parse_html_entities("<b>Log</b>\n<pre>hello\r\n</pre>");
+        assert_eq!(plain, "Log\nhello");
+        let max_len = plain.encode_utf16().count() as i32;
+        assert_eq!(ents.len(), 2);
+        for ent in ents {
+            if let tl::enums::MessageEntity::Pre(e) = ent {
+                assert!(e.offset + e.length <= max_len);
+                assert_eq!(e.offset, 4);
+                assert_eq!(e.length, 5);
+            }
+        }
     }
 }
