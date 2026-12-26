@@ -39,7 +39,7 @@ pub const DEFAULT_UPLOAD_CONNECTIONS: usize = 4;
 pub const MAX_UPLOAD_CONNECTIONS: usize = 8;
 
 /// Concurrent `SaveBigFilePart` workers pipelined per TCP connection.
-const WORKERS_PER_CONNECTION: usize = 3;
+const WORKERS_PER_CONNECTION: usize = 4;
 
 /// `BufReader` capacity ahead of chunking (`2 MiB`).
 const FILE_READ_BUF_BYTES: usize = 2 * 1024 * 1024;
@@ -178,6 +178,54 @@ struct PartChunk {
     bytes: Vec<u8>,
 }
 
+/// Reusable warm MTProto `SenderPool` socket pool held open across multi-part batch uploads
+/// so split parts avoid repeating TCP + MTProto handshakes between parts.
+pub struct PersistentUploadSockets {
+    handles: Vec<SenderPoolFatHandle>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    clients: Vec<Client>,
+}
+
+impl PersistentUploadSockets {
+    /// Open `pool_cfg.connections` (`1..=8`) warm MTProto sockets sharing `pool_cfg.session_data`.
+    #[must_use]
+    pub fn open(pool_cfg: &UploadPoolConfig) -> Self {
+        let conns = pool_cfg.connections.clamp(1, MAX_UPLOAD_CONNECTIONS);
+        let mut handles = Vec::with_capacity(conns);
+        let mut tasks = Vec::with_capacity(conns);
+        let mut clients = Vec::with_capacity(conns);
+        for _ in 0..conns {
+            let mem = Arc::new(MemorySession::from(clone_session_data(
+                &pool_cfg.session_data,
+            )));
+            let SenderPool {
+                runner,
+                updates: _updates,
+                handle,
+            } = SenderPool::new(mem, pool_cfg.api_id);
+            clients.push(Client::new(handle.clone()));
+            handles.push(handle);
+            tasks.push(tokio::spawn(runner.run()));
+        }
+        Self {
+            handles,
+            tasks,
+            clients,
+        }
+    }
+
+    /// Borrow the active pooled `Client` handles.
+    #[must_use]
+    pub fn clients(&self) -> &[Client] {
+        &self.clients
+    }
+
+    /// Gracefully close all pooled MTProto connections and await their runner tasks.
+    pub async fn shutdown(self) {
+        shutdown_pools(self.handles, self.tasks).await;
+    }
+}
+
 /// Upload `path` (`total_bytes > 10 MiB`) across `pool_cfg.connections` dedicated MTProto
 /// connections with a 2 MiB `BufReader` read-ahead pipeline and per-part FloodWait/drop retries.
 #[allow(clippy::too_many_arguments)]
@@ -193,8 +241,42 @@ pub async fn upload_big_file_parallel(
     if cancelled.load(Ordering::Relaxed) {
         return Err(BotError::Upload("Stopped by User!".into()));
     }
+    let sockets = PersistentUploadSockets::open(pool_cfg);
+    let res = upload_big_file_with_sockets(
+        sockets.clients(),
+        path,
+        total_bytes,
+        file_name,
+        counter,
+        cancelled,
+        secrets,
+    )
+    .await;
+    sockets.shutdown().await;
+    res
+}
+
+/// Upload `path` (`total_bytes > 10 MiB`) reusing already-open warm `clients` MTProto sockets.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_big_file_with_sockets(
+    clients: &[Client],
+    path: &Path,
+    total_bytes: u64,
+    file_name: &str,
+    counter: Arc<AtomicU64>,
+    cancelled: &Arc<AtomicBool>,
+    secrets: &[String],
+) -> Result<Uploaded, BotError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(BotError::Upload("Stopped by User!".into()));
+    }
+    if clients.is_empty() {
+        return Err(BotError::Upload(
+            "no MTProto upload sockets available".into(),
+        ));
+    }
     let total_parts = compute_total_parts(total_bytes)?;
-    let conns = pool_cfg.connections.clamp(2, MAX_UPLOAD_CONNECTIONS);
+    let conns = clients.len();
     let total_workers = conns * WORKERS_PER_CONNECTION;
     let file_id = generate_file_id();
     let safe_name = if file_name.is_empty() {
@@ -202,23 +284,6 @@ pub async fn upload_big_file_parallel(
     } else {
         file_name.to_owned()
     };
-
-    let mut handles: Vec<SenderPoolFatHandle> = Vec::with_capacity(conns);
-    let mut pool_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(conns);
-    let mut clients: Vec<Client> = Vec::with_capacity(conns);
-    for _ in 0..conns {
-        let mem = Arc::new(MemorySession::from(clone_session_data(
-            &pool_cfg.session_data,
-        )));
-        let SenderPool {
-            runner,
-            updates: _updates,
-            handle,
-        } = SenderPool::new(mem, pool_cfg.api_id);
-        clients.push(Client::new(handle.clone()));
-        handles.push(handle);
-        pool_tasks.push(tokio::spawn(runner.run()));
-    }
 
     debug!(
         file_id,
@@ -229,33 +294,28 @@ pub async fn upload_big_file_parallel(
         "starting parallel multi-socket SaveBigFilePart upload"
     );
 
-    let file = match File::open(path).await {
-        Ok(f) => f,
-        Err(e) => {
-            shutdown_pools(handles, pool_tasks).await;
-            return Err(BotError::Upload(format!("cannot open file: {e}")));
-        }
-    };
+    let file = File::open(path)
+        .await
+        .map_err(|e| BotError::Upload(format!("cannot open file: {e}")))?;
 
     let queue_cap = (total_workers * 2).max(8);
     let (tx, rx) = mpsc::channel::<Result<PartChunk, BotError>>(queue_cap);
     let rx = Arc::new(Mutex::new(rx));
 
-    // Sequential disk reader feeding exact 512 KiB slices (last part may be smaller).
+    // Sequential disk reader feeding exact 512 KiB slices directly without extra zero-fill/copies.
     let reader_cancel = Arc::clone(cancelled);
     let reader_handle = tokio::spawn(async move {
         let mut reader = BufReader::with_capacity(FILE_READ_BUF_BYTES, file);
         let mut part_idx: i32 = 0;
-        let mut buf = vec![0u8; MAX_CHUNK_SIZE];
         loop {
             if reader_cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let mut filled = 0usize;
-            while filled < MAX_CHUNK_SIZE {
-                match reader.read(&mut buf[filled..]).await {
+            let mut chunk_buf = Vec::with_capacity(MAX_CHUNK_SIZE);
+            while chunk_buf.len() < MAX_CHUNK_SIZE {
+                match reader.read_buf(&mut chunk_buf).await {
                     Ok(0) => break,
-                    Ok(n) => filled += n,
+                    Ok(_) => {}
                     Err(e) => {
                         let _ = tx
                             .send(Err(BotError::Upload(format!("file read failed: {e}"))))
@@ -264,18 +324,19 @@ pub async fn upload_big_file_parallel(
                     }
                 }
             }
-            if filled == 0 {
+            if chunk_buf.is_empty() {
                 break;
             }
+            let is_last = chunk_buf.len() < MAX_CHUNK_SIZE;
             let chunk = PartChunk {
                 index: part_idx,
-                bytes: buf[..filled].to_vec(),
+                bytes: chunk_buf,
             };
             part_idx = part_idx.saturating_add(1);
             if tx.send(Ok(chunk)).await.is_err() {
                 break;
             }
-            if filled < MAX_CHUNK_SIZE {
+            if is_last {
                 break;
             }
         }
@@ -384,7 +445,6 @@ pub async fn upload_big_file_parallel(
 
     reader_handle.abort();
     let _ = reader_handle.await;
-    shutdown_pools(handles, pool_tasks).await;
 
     if let Some(err) = worker_err {
         return Err(err);
@@ -466,5 +526,30 @@ mod tests {
         assert!(is_retryable_part_error("operation timed out"));
         assert!(!is_retryable_part_error("FILE_PARTS_INVALID"));
         assert!(!is_retryable_part_error("AUTH_KEY_UNREGISTERED"));
+    }
+
+    #[tokio::test]
+    async fn persistent_upload_sockets_open_expected_count_and_shutdown() {
+        let mut data = SessionData {
+            home_dc: 5,
+            ..SessionData::default()
+        };
+        data.dc_options.insert(
+            5,
+            DcOption {
+                id: 5,
+                ipv4: "127.0.0.1:443".parse().unwrap(),
+                ipv6: "[::1]:443".parse().unwrap(),
+                auth_key: Some([1u8; 256]),
+            },
+        );
+        let cfg = UploadPoolConfig {
+            api_id: 12345,
+            session_data: data,
+            connections: 6,
+        };
+        let sockets = PersistentUploadSockets::open(&cfg);
+        assert_eq!(sockets.clients().len(), 6);
+        sockets.shutdown().await;
     }
 }

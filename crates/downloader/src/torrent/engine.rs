@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use librqbit::api::TorrentIdOrHash;
@@ -272,7 +272,8 @@ pub async fn filter_magnet_trackers(magnet: &str, allow_private: bool) -> Result
 pub struct TorrentEngine {
     session_dir: PathBuf,
     http_client: reqwest::Client,
-    timeouts: TorrentTimeouts,
+    metadata_timeout_secs: Arc<AtomicU64>,
+    stall_timeout_secs: Arc<AtomicU64>,
     session: Arc<OnceCell<Arc<Session>>>,
 }
 
@@ -294,8 +295,25 @@ impl TorrentEngine {
         Self {
             session_dir,
             http_client,
-            timeouts,
+            metadata_timeout_secs: Arc::new(AtomicU64::new(timeouts.metadata.as_secs())),
+            stall_timeout_secs: Arc::new(AtomicU64::new(timeouts.stall.as_secs())),
             session: Arc::new(OnceCell::new()),
+        }
+    }
+
+    /// Update metadata and stall timeouts live (e.g. from `/bsetting`, in seconds; `0` disables).
+    pub fn set_timeouts(&self, metadata_secs: u64, stall_secs: u64) {
+        self.metadata_timeout_secs
+            .store(metadata_secs, Ordering::Relaxed);
+        self.stall_timeout_secs.store(stall_secs, Ordering::Relaxed);
+    }
+
+    /// Snapshot current metadata and stall timeouts.
+    #[must_use]
+    pub fn timeouts(&self) -> TorrentTimeouts {
+        TorrentTimeouts {
+            metadata: Duration::from_secs(self.metadata_timeout_secs.load(Ordering::Relaxed)),
+            stall: Duration::from_secs(self.stall_timeout_secs.load(Ordering::Relaxed)),
         }
     }
 
@@ -387,6 +405,7 @@ impl TorrentEngine {
             ..AddTorrentOptions::default()
         };
 
+        let timeouts = self.timeouts();
         let add_resp = race_add_torrent(
             async {
                 session
@@ -395,7 +414,7 @@ impl TorrentEngine {
                     .map_err(|e| BotError::Download(format!("failed to add torrent: {e}")))
             },
             Arc::clone(&cancelled),
-            self.timeouts.metadata,
+            timeouts.metadata,
         )
         .await?;
         let (tid, handle) = unwrap_added_torrent(add_resp)?;
@@ -421,7 +440,7 @@ impl TorrentEngine {
 
         let mut wait_fut = std::pin::pin!(handle.wait_until_completed());
         let mut tick = tokio::time::interval(POLL_INTERVAL);
-        let mut stall = StallTracker::new(self.timeouts.stall, Instant::now());
+        let mut stall = StallTracker::new(timeouts.stall, Instant::now());
 
         loop {
             tokio::select! {
@@ -455,7 +474,7 @@ impl TorrentEngine {
                         let _ = session.delete(TorrentIdOrHash::Id(tid), true).await;
                         return Err(BotError::Download(format!(
                             "torrent stalled: no download progress for {}s",
-                            self.timeouts.stall.as_secs()
+                            timeouts.stall.as_secs()
                         )));
                     }
                     let total = (stats.total_bytes > 0).then_some(stats.total_bytes);

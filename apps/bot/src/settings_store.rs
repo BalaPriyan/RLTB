@@ -53,6 +53,10 @@ const BOT_VAR_KEYS: &[&str] = &[
     "QUEUE_UPLOAD",
     "BOT_MAX_TASKS",
     "USER_MAX_TASKS",
+    "UPLOAD_CONNECTIONS",
+    "HTTP_CONNECTIONS",
+    "TORRENT_METADATA_TIMEOUT",
+    "TORRENT_STALL_TIMEOUT",
     "RSS_DELAY",
     "RSS_CHAT",
 ];
@@ -109,6 +113,10 @@ pub struct RuntimeSettings {
     pub queue_upload: usize,
     pub bot_max_tasks: usize,
     pub user_max_tasks: usize,
+    pub upload_connections: usize,
+    pub http_connections: usize,
+    pub torrent_metadata_timeout: u64,
+    pub torrent_stall_timeout: u64,
     pub incomplete_task_notifier: bool,
     pub rss_delay: u64,
     pub rss_chat: i64,
@@ -165,6 +173,10 @@ impl RuntimeSettings {
             "QUEUE_UPLOAD": i64::try_from(self.queue_upload).unwrap_or(0),
             "BOT_MAX_TASKS": i64::try_from(self.bot_max_tasks).unwrap_or(0),
             "USER_MAX_TASKS": i64::try_from(self.user_max_tasks).unwrap_or(0),
+            "UPLOAD_CONNECTIONS": i64::try_from(self.upload_connections).unwrap_or(4),
+            "HTTP_CONNECTIONS": i64::try_from(self.http_connections).unwrap_or(8),
+            "TORRENT_METADATA_TIMEOUT": i64::try_from(self.torrent_metadata_timeout).unwrap_or(120),
+            "TORRENT_STALL_TIMEOUT": i64::try_from(self.torrent_stall_timeout).unwrap_or(300),
             "INCOMPLETE_TASK_NOTIFIER": self.incomplete_task_notifier,
             "RSS_DELAY": i64::try_from(self.rss_delay).unwrap_or(600),
             "RSS_CHAT": self.rss_chat,
@@ -399,6 +411,8 @@ pub struct SettingsStore {
     bot_username: RwLock<String>,
     session: RwLock<Option<Arc<mltb_telegram::MongoSession>>>,
     bot_upload_pool: RwLock<Option<mltb_uploader::parallel_mtproto::UploadPoolConfig>>,
+    user_session: RwLock<Option<Arc<crate::user_client::UserSessionHandle>>>,
+    torrent_engine: RwLock<Option<Arc<mltb_downloader::torrent::TorrentEngine>>>,
     queues: RwLock<Option<crate::transfer_opts::QueueLimits>>,
     task_limits: RwLock<(usize, usize)>,
     has_user_session: std::sync::atomic::AtomicBool,
@@ -426,6 +440,8 @@ impl SettingsStore {
             bot_username: RwLock::new(String::new()),
             session: RwLock::new(None),
             bot_upload_pool: RwLock::new(None),
+            user_session: RwLock::new(None),
+            torrent_engine: RwLock::new(None),
             queues: RwLock::new(None),
             has_user_session: std::sync::atomic::AtomicBool::new(false),
             db,
@@ -476,6 +492,27 @@ impl SettingsStore {
         &self,
     ) -> Option<mltb_uploader::parallel_mtproto::UploadPoolConfig> {
         self.bot_upload_pool.read().await.clone()
+    }
+
+    /// Attach the live `UserSessionHandle` so `UPLOAD_CONNECTIONS` updates take effect immediately.
+    pub async fn set_user_session(
+        &self,
+        user_session: Option<Arc<crate::user_client::UserSessionHandle>>,
+    ) {
+        *self.user_session.write().await = user_session;
+    }
+
+    /// Attach the shared `TorrentEngine` so timeout changes take effect immediately.
+    pub async fn set_torrent_engine(
+        &self,
+        torrent_engine: Arc<mltb_downloader::torrent::TorrentEngine>,
+    ) {
+        *self.torrent_engine.write().await = Some(torrent_engine);
+    }
+
+    /// Current default HTTP download connection count (`HTTP_CONNECTIONS`, 1..=16).
+    pub async fn http_connections(&self) -> usize {
+        self.global.read().await.http_connections.clamp(1, 16)
     }
 
     /// Attach live [`crate::transfer_opts::QueueLimits`] so `/bsetting` updates take effect immediately.
@@ -802,6 +839,50 @@ impl SettingsStore {
                 g.user_max_tasks = n;
                 n.to_string()
             }
+            "UPLOAD_CONNECTIONS" => {
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_UPLOAD_CONNECTIONS
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter integer (1..=8)".to_owned())?
+                }
+                .clamp(1, mltb_uploader::parallel_mtproto::MAX_UPLOAD_CONNECTIONS);
+                g.upload_connections = n;
+                n.to_string()
+            }
+            "HTTP_CONNECTIONS" => {
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_HTTP_CONNECTIONS
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter integer (1..=16)".to_owned())?
+                }
+                .clamp(1, 16);
+                g.http_connections = n;
+                n.to_string()
+            }
+            "TORRENT_METADATA_TIMEOUT" => {
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_TORRENT_METADATA_TIMEOUT_SECS
+                } else {
+                    val.parse::<u64>()
+                        .map_err(|_| "Enter seconds (30..=3600)".to_owned())?
+                }
+                .clamp(30, 3_600);
+                g.torrent_metadata_timeout = n;
+                n.to_string()
+            }
+            "TORRENT_STALL_TIMEOUT" => {
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_TORRENT_STALL_TIMEOUT_SECS
+                } else {
+                    val.parse::<u64>()
+                        .map_err(|_| "Enter seconds (60..=3600)".to_owned())?
+                }
+                .clamp(60, 3_600);
+                g.torrent_stall_timeout = n;
+                n.to_string()
+            }
             "RSS_DELAY" => {
                 let n = val
                     .parse::<u64>()
@@ -825,8 +906,13 @@ impl SettingsStore {
         let doc = g.to_doc();
         let (qa, qd, qu) = (g.queue_all, g.queue_download, g.queue_upload);
         let (umax, bmax) = (g.user_max_tasks, g.bot_max_tasks);
+        let upload_conns = g.upload_connections;
+        let (t_meta, t_stall) = (g.torrent_metadata_timeout, g.torrent_stall_timeout);
         let update_queues = matches!(key, "QUEUE_ALL" | "QUEUE_DOWNLOAD" | "QUEUE_UPLOAD");
         let update_limits = matches!(key, "BOT_MAX_TASKS" | "USER_MAX_TASKS");
+        let update_upload_conns = key == "UPLOAD_CONNECTIONS";
+        let update_torrent_timeouts =
+            matches!(key, "TORRENT_METADATA_TIMEOUT" | "TORRENT_STALL_TIMEOUT");
         let truncate_tasks = key == "INCOMPLETE_TASK_NOTIFIER" && !g.incomplete_task_notifier;
         drop(g);
 
@@ -835,6 +921,19 @@ impl SettingsStore {
         }
         if update_limits {
             *self.task_limits.write().await = (umax, bmax);
+        }
+        if update_upload_conns {
+            let clamped =
+                upload_conns.clamp(1, mltb_uploader::parallel_mtproto::MAX_UPLOAD_CONNECTIONS);
+            if let Some(pool) = self.bot_upload_pool.write().await.as_mut() {
+                pool.connections = clamped;
+            }
+            if let Some(user_session) = self.user_session.read().await.as_ref() {
+                user_session.set_upload_connections(clamped).await;
+            }
+        }
+        if update_torrent_timeouts && let Some(engine) = self.torrent_engine.read().await.as_ref() {
+            engine.set_timeouts(t_meta, t_stall);
         }
 
         if let Some(db) = &self.db {
@@ -880,6 +979,10 @@ impl SettingsStore {
             "QUEUE_UPLOAD" => g.queue_upload.to_string(),
             "BOT_MAX_TASKS" => g.bot_max_tasks.to_string(),
             "USER_MAX_TASKS" => g.user_max_tasks.to_string(),
+            "UPLOAD_CONNECTIONS" => g.upload_connections.to_string(),
+            "HTTP_CONNECTIONS" => g.http_connections.to_string(),
+            "TORRENT_METADATA_TIMEOUT" => g.torrent_metadata_timeout.to_string(),
+            "TORRENT_STALL_TIMEOUT" => g.torrent_stall_timeout.to_string(),
             "RSS_DELAY" => g.rss_delay.to_string(),
             "RSS_CHAT" => g.rss_chat.to_string(),
             _ => return None,
@@ -971,6 +1074,18 @@ impl SettingsStore {
             q.set_limits(base.queue_all, base.queue_download, base.queue_upload);
         }
         *self.task_limits.write().await = (base.user_max_tasks, base.bot_max_tasks);
+        let upload_conns = base
+            .upload_connections
+            .clamp(1, mltb_uploader::parallel_mtproto::MAX_UPLOAD_CONNECTIONS);
+        if let Some(pool) = self.bot_upload_pool.write().await.as_mut() {
+            pool.connections = upload_conns;
+        }
+        if let Some(user_session) = self.user_session.read().await.as_ref() {
+            user_session.set_upload_connections(upload_conns).await;
+        }
+        if let Some(engine) = self.torrent_engine.read().await.as_ref() {
+            engine.set_timeouts(base.torrent_metadata_timeout, base.torrent_stall_timeout);
+        }
         *self.global.write().await = base.clone();
         if let Some(db) = &self.db
             && let Err(err) = db.update_config(base.to_doc()).await
@@ -1216,7 +1331,7 @@ impl SettingsStore {
             "Offline (in-memory / local fallback)".to_owned()
         };
         let text = format!(
-            "<b>Bot Settings</b>\n<b>MongoDB:</b> {db_status}\n<i>Secrets (</i><code>BOT_TOKEN</code>, <code>TELEGRAM_HASH</code>, <code>DATABASE_URL</code><i>) are locked for security.</i>"
+            "<b>Bot Settings</b>\n<b>MongoDB:</b> {db_status}\n<i>Secrets (</i><code>BOT_TOKEN</code>, <code>TELEGRAM_HASH</code>, <code>DATABASE_URL</code>, <code>USER_SESSION_STRING</code><i>) are locked for security.</i>"
         );
         let mut bm = ButtonMaker::new();
         bm.data_button("Config Variables", "bs:var:0:view", ButtonPosition::Body);
@@ -1275,19 +1390,40 @@ impl SettingsStore {
     ) -> (String, ReplyMarkup) {
         let cur = Self::get_bot_var_value(g, key).unwrap_or_default();
         let display = escape_html(empty_or(&cur, "None"));
-        let extra_hint = if key == "LEECH_SPLIT_SIZE" {
-            let max = mltb_config::max_split_bytes(has_user_session);
-            let mode = if has_user_session {
-                "4000 MiB default — USER_SESSION_STRING set"
-            } else {
-                "2000 MiB default — bot mode"
-            };
-            format!(
-                "\n<i>0 or - = auto ({}, {mode}). Accepts bytes or e.g. </i><code>500MB</code>, <code>1.5GB</code>, <code>2GB</code>.",
-                mltb_downloader::common::format_bytes(max)
-            )
-        } else {
-            String::new()
+        let extra_hint = match key {
+            "LEECH_SPLIT_SIZE" => {
+                let max = mltb_config::max_split_bytes(has_user_session);
+                let mode = if has_user_session {
+                    "4000 MiB default — USER_SESSION_STRING set"
+                } else {
+                    "2000 MiB default — bot mode"
+                };
+                format!(
+                    "\n<i>0 or - = auto ({}, {mode}). Accepts bytes or e.g. </i><code>500MB</code>, <code>1.5GB</code>, <code>2GB</code>.",
+                    mltb_downloader::common::format_bytes(max)
+                )
+            }
+            "UPLOAD_CONNECTIONS" => format!(
+                "\n<i>Parallel MTProto TCP sockets per large-file upload (1..=8; 1 = single-socket fallback; default {}). Changes take effect immediately without restart.</i>",
+                mltb_config::DEFAULT_UPLOAD_CONNECTIONS
+            ),
+            "HTTP_CONNECTIONS" => format!(
+                "\n<i>Default parallel HTTP Range connections per /leech download when -c is omitted (1..=16; default {}).</i>",
+                mltb_config::DEFAULT_HTTP_CONNECTIONS
+            ),
+            "BOT_MAX_TASKS" | "USER_MAX_TASKS" => {
+                "\n<i>Maximum concurrent active tasks (0 or - = unlimited). Applies live without restart.</i>"
+                    .to_owned()
+            }
+            "TORRENT_METADATA_TIMEOUT" => format!(
+                "\n<i>Magnet/metadata resolution timeout in seconds (30..=3600; default {}).</i>",
+                mltb_config::DEFAULT_TORRENT_METADATA_TIMEOUT_SECS
+            ),
+            "TORRENT_STALL_TIMEOUT" => format!(
+                "\n<i>Zero-progress stall timeout in seconds before aborting a torrent (60..=3600; default {}).</i>",
+                mltb_config::DEFAULT_TORRENT_STALL_TIMEOUT_SECS
+            ),
+            _ => String::new(),
         };
         let text = format!(
             "Send a valid value for <code>{key}</code>.\n<b>Current value:</b> <code>{display}</code>{extra_hint}\n<i>Send </i><code>-</code><i> to clear. Timeout: 60 sec.</i>"
@@ -1923,6 +2059,10 @@ mod tests {
             queue_upload: 0,
             bot_max_tasks: 0,
             user_max_tasks: 0,
+            upload_connections: 4,
+            http_connections: 8,
+            torrent_metadata_timeout: 120,
+            torrent_stall_timeout: 300,
             incomplete_task_notifier: false,
             rss_delay: 600,
             rss_chat: 0,
@@ -2093,5 +2233,59 @@ mod tests {
 
         store.reset_bot_settings().await;
         assert_eq!(store.task_limits().await, (2, 5));
+    }
+
+    #[tokio::test]
+    async fn live_connection_and_torrent_settings_update_and_reset() {
+        let tasks = Arc::new(mltb_scheduler::TaskManager::new());
+        let ui = Arc::new(StatusUi::new(
+            tasks,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(3),
+            4,
+            Arc::from([]),
+        ));
+        let store = SettingsStore::new(sample_global(), None, ui, Arc::from([]));
+        assert_eq!(store.http_connections().await, 8);
+
+        assert_eq!(
+            store
+                .apply_bot_setting("UPLOAD_CONNECTIONS", "6")
+                .await
+                .unwrap(),
+            "6"
+        );
+        assert_eq!(
+            store
+                .apply_bot_setting("HTTP_CONNECTIONS", "12")
+                .await
+                .unwrap(),
+            "12"
+        );
+        assert_eq!(store.http_connections().await, 12);
+        assert_eq!(
+            store
+                .apply_bot_setting("TORRENT_METADATA_TIMEOUT", "180")
+                .await
+                .unwrap(),
+            "180"
+        );
+        assert_eq!(
+            store
+                .apply_bot_setting("TORRENT_STALL_TIMEOUT", "420")
+                .await
+                .unwrap(),
+            "420"
+        );
+
+        let (t_meta, t_stall) = {
+            let g = store.global.read().await;
+            (g.torrent_metadata_timeout, g.torrent_stall_timeout)
+        };
+        assert_eq!((t_meta, t_stall), (180, 420));
+
+        store.reset_bot_settings().await;
+        assert_eq!(store.http_connections().await, 8);
+        assert_eq!(store.global.read().await.upload_connections, 4);
     }
 }

@@ -15,7 +15,7 @@ use mltb_config::Config;
 use mltb_security::redact_error;
 use mltb_telegram::build_user_memory_session;
 use mltb_uploader::parallel_mtproto::{
-    UploadPoolConfig, export_upload_session_data, upload_connections_from_env,
+    MAX_UPLOAD_CONNECTIONS, UploadPoolConfig, export_upload_session_data,
 };
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
@@ -27,7 +27,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// Live runtime handle for the optional `USER_SESSION_STRING` MTProto user account.
 pub struct UserSessionHandle {
     pub client: Client,
-    pub upload_pool: Option<UploadPoolConfig>,
+    upload_pool: RwLock<Option<UploadPoolConfig>>,
     pool_handle: SenderPoolFatHandle,
     pool_task: Mutex<Option<JoinHandle<()>>>,
     pub is_premium: bool,
@@ -35,6 +35,17 @@ pub struct UserSessionHandle {
 }
 
 impl UserSessionHandle {
+    /// Snapshot the parallel MTProto upload pool config (live-updatable via `/bsetting`).
+    pub async fn upload_pool(&self) -> Option<UploadPoolConfig> {
+        self.upload_pool.read().await.clone()
+    }
+
+    /// Update the parallel MTProto socket count live when `UPLOAD_CONNECTIONS` changes.
+    pub async fn set_upload_connections(&self, conns: usize) {
+        if let Some(pool) = self.upload_pool.write().await.as_mut() {
+            pool.connections = conns.clamp(1, MAX_UPLOAD_CONNECTIONS);
+        }
+    }
     /// Resolve `dump_chat_id` using the user account's own dialogs (account-specific `PeerAuth`).
     pub async fn resolve_dump_peer(&self, dump_chat_id: i64) -> Option<PeerRef> {
         if dump_chat_id == 0 {
@@ -167,7 +178,7 @@ pub async fn connect_user_session(
 
     let is_premium = matches!(&me.raw, tl::enums::User::User(u) if u.premium);
     let user_id = me.id().bot_api_dialog_id().unwrap_or(0);
-    let connections = upload_connections_from_env();
+    let connections = config.upload_connections.clamp(1, MAX_UPLOAD_CONNECTIONS);
     let upload_pool = export_upload_session_data(&*session).map(|session_data| UploadPoolConfig {
         api_id: config.telegram_api,
         session_data,
@@ -192,7 +203,7 @@ pub async fn connect_user_session(
 
     Some(Arc::new(UserSessionHandle {
         client,
-        upload_pool,
+        upload_pool: RwLock::new(upload_pool),
         pool_handle: handle,
         pool_task: Mutex::new(Some(pool_task)),
         is_premium,

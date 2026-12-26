@@ -122,6 +122,7 @@ pub struct LeechArgs {
     pub url: Option<String>,
     pub custom_name: Option<String>,
     pub connections: usize,
+    pub has_explicit_connections: bool,
     pub is_bulk: bool,
     pub bulk_start: usize,
     pub bulk_end: usize,
@@ -232,6 +233,7 @@ pub fn parse_leech_args(raw: &str) -> LeechArgs {
             "-c" if i + 1 < tokens.len() => {
                 if let Ok(n) = tokens[i + 1].parse::<usize>() {
                     out.connections = n.clamp(1, 16);
+                    out.has_explicit_connections = true;
                 }
                 i += 2;
             }
@@ -433,6 +435,12 @@ impl LeechManager {
             task_db_keys: RwLock::new(HashMap::new()),
             secrets,
         }
+    }
+
+    /// Expose the shared `TorrentEngine` so live `/bsetting` edits can update timeouts.
+    #[must_use]
+    pub fn torrent_engine(&self) -> Arc<TorrentEngine> {
+        Arc::clone(&self.torrent_engine)
     }
 
     /// Cache a seen `PeerRef` so `LEECH_DUMP_CHAT` and shutdown notices resolve cleanly.
@@ -938,8 +946,13 @@ impl LeechManager {
                         let pass = args.auth_pass.as_deref().unwrap_or("");
                         headers.push(("Authorization".to_owned(), encode_basic_auth(user, pass)));
                     }
+                    let effective_connections = if args.has_explicit_connections {
+                        args.connections
+                    } else {
+                        self.settings_store.http_connections().await
+                    };
                     let cfg = HttpDownloadConfig {
-                        connections: args.connections,
+                        connections: effective_connections,
                         custom_name: args.custom_name.clone().or(resolved.suggested_name),
                         headers,
                         allow_private_urls: allow_private,

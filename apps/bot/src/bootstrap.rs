@@ -85,6 +85,10 @@ fn build_non_secret_config_doc(config: &Config) -> mltb_database::bson::Document
         "QUEUE_UPLOAD": i64::try_from(config.queue_upload).unwrap_or(0),
         "BOT_MAX_TASKS": i64::try_from(config.bot_max_tasks).unwrap_or(0),
         "USER_MAX_TASKS": i64::try_from(config.user_max_tasks).unwrap_or(0),
+        "UPLOAD_CONNECTIONS": i64::try_from(config.upload_connections).unwrap_or(4),
+        "HTTP_CONNECTIONS": i64::try_from(config.http_connections).unwrap_or(8),
+        "TORRENT_METADATA_TIMEOUT": i64::try_from(config.torrent_metadata_timeout).unwrap_or(120),
+        "TORRENT_STALL_TIMEOUT": i64::try_from(config.torrent_stall_timeout).unwrap_or(300),
         "DATABASE_NAME": &config.database_name,
         "INCOMPLETE_TASK_NOTIFIER": config.incomplete_task_notifier,
         "RSS_DELAY": i64::try_from(config.rss_delay).unwrap_or(600),
@@ -160,6 +164,27 @@ fn apply_db_config_overrides(config: &mut Config, doc: &mltb_database::bson::Doc
         && let Ok(n) = usize::try_from(v)
     {
         config.user_max_tasks = n;
+    }
+    if let Ok(v) = doc.get_i64("UPLOAD_CONNECTIONS")
+        && let Ok(n) = usize::try_from(v)
+    {
+        config.upload_connections =
+            n.clamp(1, mltb_uploader::parallel_mtproto::MAX_UPLOAD_CONNECTIONS);
+    }
+    if let Ok(v) = doc.get_i64("HTTP_CONNECTIONS")
+        && let Ok(n) = usize::try_from(v)
+    {
+        config.http_connections = n.clamp(1, 16);
+    }
+    if let Ok(v) = doc.get_i64("TORRENT_METADATA_TIMEOUT")
+        && let Ok(n) = u64::try_from(v)
+    {
+        config.torrent_metadata_timeout = n.clamp(30, 3_600);
+    }
+    if let Ok(v) = doc.get_i64("TORRENT_STALL_TIMEOUT")
+        && let Ok(n) = u64::try_from(v)
+    {
+        config.torrent_stall_timeout = n.clamp(60, 3_600);
     }
     if let Ok(v) = doc.get_bool("INCOMPLETE_TASK_NOTIFIER") {
         config.incomplete_task_notifier = v;
@@ -357,6 +382,10 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         queue_upload: config.queue_upload,
         bot_max_tasks: config.bot_max_tasks,
         user_max_tasks: config.user_max_tasks,
+        upload_connections: config.upload_connections,
+        http_connections: config.http_connections,
+        torrent_metadata_timeout: config.torrent_metadata_timeout,
+        torrent_stall_timeout: config.torrent_stall_timeout,
         incomplete_task_notifier: config.incomplete_task_notifier,
         rss_delay: config.rss_delay,
         rss_chat: config.rss_chat,
@@ -369,7 +398,10 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
     ));
     settings_store.set_bot_username(bot_username).await;
     settings_store.set_has_user_session(user_premium_ready);
-    let bot_upload_conns = mltb_uploader::parallel_mtproto::upload_connections_from_env();
+    settings_store.set_user_session(user_session.clone()).await;
+    let bot_upload_conns = config
+        .upload_connections
+        .clamp(1, mltb_uploader::parallel_mtproto::MAX_UPLOAD_CONNECTIONS);
     let bot_upload_pool = mltb_uploader::parallel_mtproto::export_upload_session_data(&*session)
         .map(
             |session_data| mltb_uploader::parallel_mtproto::UploadPoolConfig {
@@ -405,6 +437,12 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         user_session.clone(),
         Arc::clone(&secrets),
     ));
+    let torrent_engine = leech.torrent_engine();
+    torrent_engine.set_timeouts(
+        config.torrent_metadata_timeout,
+        config.torrent_stall_timeout,
+    );
+    settings_store.set_torrent_engine(torrent_engine).await;
     let ytdl = Arc::new(YtdlManager::new(
         rdlp_client,
         Arc::clone(&status_ui),
@@ -508,6 +546,10 @@ mod tests {
             queue_upload: 0,
             user_max_tasks: 0,
             bot_max_tasks: 0,
+            upload_connections: 4,
+            http_connections: 8,
+            torrent_metadata_timeout: 120,
+            torrent_stall_timeout: 300,
             database_url: "mongodb+srv://secret_uri".into(),
             database_name: "mltb".into(),
             incomplete_task_notifier: false,
@@ -534,6 +576,10 @@ mod tests {
             "EXCLUDED_EXTENSIONS": "txt log",
             "INCLUDED_EXTENSIONS": "mp4 mkv",
             "NAME_SUBSTITUTE": "foo/bar/s",
+            "UPLOAD_CONNECTIONS": 6_i64,
+            "HTTP_CONNECTIONS": 12_i64,
+            "TORRENT_METADATA_TIMEOUT": 180_i64,
+            "TORRENT_STALL_TIMEOUT": 420_i64,
             "BOT_TOKEN": "hijack",
         };
         apply_db_config_overrides(&mut cfg, &overrides);
@@ -545,6 +591,10 @@ mod tests {
         assert!(cfg.included_extensions.contains("mp4"));
         assert!(cfg.included_extensions.contains("mkv"));
         assert_eq!(format_name_sub_rules(&cfg.name_substitute), "foo/bar/s");
+        assert_eq!(cfg.upload_connections, 6);
+        assert_eq!(cfg.http_connections, 12);
+        assert_eq!(cfg.torrent_metadata_timeout, 180);
+        assert_eq!(cfg.torrent_stall_timeout, 420);
         assert_eq!(cfg.bot_token, "7480227009:super_secret_token");
     }
 }

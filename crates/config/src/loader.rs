@@ -28,6 +28,18 @@ pub const DEFAULT_LOG_FILE: &str = "log.txt";
 /// Default HTTP health-check server port (`BASE_URL_PORT` / `PORT`, `0` disables).
 pub const DEFAULT_BASE_URL_PORT: u16 = 8080;
 
+/// Default parallel MTProto connections per big-file upload (`UPLOAD_CONNECTIONS`, `1..=8`).
+pub const DEFAULT_UPLOAD_CONNECTIONS: usize = 4;
+
+/// Default parallel HTTP Range connections per `/leech` download (`HTTP_CONNECTIONS`, `1..=16`).
+pub const DEFAULT_HTTP_CONNECTIONS: usize = 8;
+
+/// Default BitTorrent metadata timeout in seconds (`TORRENT_METADATA_TIMEOUT`, `0` disables).
+pub const DEFAULT_TORRENT_METADATA_TIMEOUT_SECS: u64 = 120;
+
+/// Default BitTorrent stall timeout in seconds (`TORRENT_STALL_TIMEOUT`, `0` disables).
+pub const DEFAULT_TORRENT_STALL_TIMEOUT_SECS: u64 = 300;
+
 /// Maximum single-file upload size for Telegram MTProto bot uploads.
 ///
 /// `grammers-client 0.12.0` uses `MAX_CHUNK_SIZE = 512 KiB` and enforces no client-side cap;
@@ -122,6 +134,14 @@ pub struct Config {
     pub user_max_tasks: usize,
     /// Max concurrent active tasks across the whole bot (`0` = unlimited).
     pub bot_max_tasks: usize,
+    /// Dedicated MTProto connections per big-file (`> 10 MiB`) upload (`UPLOAD_CONNECTIONS`, `1..=8`).
+    pub upload_connections: usize,
+    /// Default parallel HTTP Range connections per download (`HTTP_CONNECTIONS`, `1..=16`).
+    pub http_connections: usize,
+    /// BitTorrent magnet metadata resolution timeout in seconds (`0` disables).
+    pub torrent_metadata_timeout: u64,
+    /// BitTorrent stall timeout in seconds (`0` disables).
+    pub torrent_stall_timeout: u64,
     /// Optional MongoDB connection URI (`DATABASE_URL`).
     pub database_url: String,
     /// MongoDB database name (`DATABASE_NAME`, default `"mltb"`).
@@ -216,6 +236,32 @@ impl Config {
             queue_upload: parse_env!("QUEUE_UPLOAD", usize, 0, BotError::Config)?,
             user_max_tasks: parse_env!("USER_MAX_TASKS", usize, 0, BotError::Config)?,
             bot_max_tasks: parse_env!("BOT_MAX_TASKS", usize, 0, BotError::Config)?,
+            upload_connections: parse_env!(
+                "UPLOAD_CONNECTIONS",
+                usize,
+                DEFAULT_UPLOAD_CONNECTIONS,
+                BotError::Config
+            )?
+            .clamp(1, 8),
+            http_connections: parse_env!(
+                "HTTP_CONNECTIONS",
+                usize,
+                DEFAULT_HTTP_CONNECTIONS,
+                BotError::Config
+            )?
+            .clamp(1, 16),
+            torrent_metadata_timeout: parse_env!(
+                "TORRENT_METADATA_TIMEOUT",
+                u64,
+                DEFAULT_TORRENT_METADATA_TIMEOUT_SECS,
+                BotError::Config
+            )?,
+            torrent_stall_timeout: parse_env!(
+                "TORRENT_STALL_TIMEOUT",
+                u64,
+                DEFAULT_TORRENT_STALL_TIMEOUT_SECS,
+                BotError::Config
+            )?,
             database_url: optional_env!("DATABASE_URL", ""),
             database_name: optional_env!("DATABASE_NAME", DEFAULT_DATABASE_NAME),
             incomplete_task_notifier: environment::bool_from_env(

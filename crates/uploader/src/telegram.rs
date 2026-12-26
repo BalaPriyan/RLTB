@@ -19,7 +19,9 @@ use mltb_telegram::{flood_wait_delay, parse_flood_wait_secs};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, ReadBuf};
 
-use crate::parallel_mtproto::{BIG_FILE_THRESHOLD, UploadPoolConfig, upload_big_file_parallel};
+use crate::parallel_mtproto::{
+    BIG_FILE_THRESHOLD, UploadPoolConfig, upload_big_file_parallel, upload_big_file_with_sockets,
+};
 
 /// Snapshot emitted during file upload.
 #[derive(Debug, Clone, Copy)]
@@ -315,13 +317,14 @@ where
     }
 }
 
-/// Stream `path` onto Telegram using `upload_big_file_parallel` when `total_u64 > 10 MiB`
-/// and `pool` has `connections > 1`, or fallback to `client.upload_stream` with retry on
+/// Stream `path` onto Telegram using warm sockets or `upload_big_file_parallel` when
+/// `total_u64 > 10 MiB` and `conns > 1`, or fallback to `client.upload_stream` with retry on
 /// transient MTProto/FloodWait errors.
 #[allow(clippy::too_many_arguments)]
 async fn upload_path_with_pool(
     client: &Client,
     pool: Option<&UploadPoolConfig>,
+    warm_sockets: Option<&[Client]>,
     path: &Path,
     total_u64: u64,
     total_usize: usize,
@@ -330,14 +333,23 @@ async fn upload_path_with_pool(
     cancelled: &Arc<AtomicBool>,
     secrets: &[String],
 ) -> Result<grammers_client::media::Uploaded, BotError> {
-    if total_u64 > BIG_FILE_THRESHOLD
-        && let Some(pool_cfg) = pool
-        && pool_cfg.connections > 1
-    {
-        return upload_big_file_parallel(
-            pool_cfg, path, total_u64, file_name, counter, cancelled, secrets,
-        )
-        .await;
+    if total_u64 > BIG_FILE_THRESHOLD {
+        if let Some(clients) = warm_sockets
+            && clients.len() > 1
+        {
+            return upload_big_file_with_sockets(
+                clients, path, total_u64, file_name, counter, cancelled, secrets,
+            )
+            .await;
+        }
+        if let Some(pool_cfg) = pool
+            && pool_cfg.connections > 1
+        {
+            return upload_big_file_parallel(
+                pool_cfg, path, total_u64, file_name, counter, cancelled, secrets,
+            )
+            .await;
+        }
     }
 
     let mut upload_attempt = 0usize;
@@ -402,6 +414,8 @@ pub struct HybridUploadContext {
     pub user: Option<Client>,
     pub bot_pool: Option<UploadPoolConfig>,
     pub user_pool: Option<UploadPoolConfig>,
+    pub bot_sockets: Option<Arc<Vec<Client>>>,
+    pub user_sockets: Option<Arc<Vec<Client>>>,
     pub user_dump_peer: Option<PeerRef>,
     pub bot_dump_peer: Option<PeerRef>,
     pub user_is_premium: bool,
@@ -667,6 +681,7 @@ where
         return upload_file_internal(
             &hybrid.bot,
             hybrid.bot_pool.as_ref(),
+            hybrid.bot_sockets.as_deref().map(Vec::as_slice),
             primary_peer,
             copy_peers,
             path,
@@ -686,6 +701,7 @@ where
     let (uploaded_bytes, dump_msg_id, _) = upload_file_internal(
         user_client,
         hybrid.user_pool.as_ref(),
+        hybrid.user_sockets.as_deref().map(Vec::as_slice),
         user_dump_peer,
         &[],
         path,
@@ -702,42 +718,274 @@ where
     )
     .await?;
 
-    let copy_results = if copy_peers.is_empty() {
-        Vec::new()
-    } else if let Some(mid) = dump_msg_id {
-        match fetch_reusable_media_by_ids(&hybrid.bot, bot_dump_peer, &[mid], &secrets).await {
-            Ok(medias) => {
-                let first = medias.first().and_then(|m| m.as_ref());
-                copy_single_media_to_peers(
-                    &hybrid.bot,
-                    first,
-                    copy_peers,
-                    caption,
-                    &cancel_copy,
-                    &secrets,
-                )
-                .await
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                copy_peers
-                    .iter()
-                    .map(|_| Err(BotError::Upload(msg.clone())))
-                    .collect()
-            }
-        }
+    let copy_results = copy_hybrid_dump_single(
+        &hybrid.bot,
+        bot_dump_peer,
+        dump_msg_id,
+        copy_peers,
+        caption,
+        &cancel_copy,
+        &secrets,
+    )
+    .await;
+
+    Ok((uploaded_bytes, dump_msg_id, copy_results))
+}
+
+/// Uploaded big/small file payload awaiting sequential `send_message` + `copy_media` finalization.
+/// Used by multi-part pipelining to upload part `k+1` concurrently while honoring strict `k, k+1` send order.
+pub struct PreparedHybridUpload {
+    uploaded: grammers_client::media::Uploaded,
+    size_bytes: u64,
+    use_user: bool,
+    path: std::path::PathBuf,
+    caption: String,
+    as_document: bool,
+    thumbnail_path: Option<std::path::PathBuf>,
+}
+
+/// Upload a single file's raw bytes onto Telegram MTProto (reusing `hybrid`'s warm socket pools),
+/// updating `counter` for caller-aggregated progress without sending the Telegram message yet.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_hybrid_part_bytes(
+    hybrid: &HybridUploadContext,
+    path: &Path,
+    caption: &str,
+    options: UploadOptions,
+    counter: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+    secrets: Arc<[String]>,
+) -> Result<PreparedHybridUpload, BotError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(BotError::Upload("Stopped by User!".into()));
+    }
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| BotError::Upload(format!("cannot stat file: {e}")))?;
+    let total_u64 = meta.len();
+    if let Some(max) = options.max_file_bytes
+        && total_u64 > max
+    {
+        return Err(BotError::Upload(format!(
+            "file ({total_u64} bytes) exceeds active uploader limit ({max} bytes); enable splitting or lower LEECH_SPLIT_SIZE"
+        )));
+    }
+    let total_usize = usize::try_from(total_u64)
+        .map_err(|_| BotError::Upload("file exceeds platform usize limit".into()))?;
+    let file_name = options
+        .file_name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "media.bin".to_owned())
+        });
+
+    let use_user = hybrid.select_user_route(total_u64).is_some();
+    let (client, pool, warm_sockets) = if use_user {
+        let user_client = hybrid
+            .user
+            .as_ref()
+            .ok_or_else(|| BotError::Upload("user session missing for hybrid part".into()))?;
+        (
+            user_client,
+            hybrid.user_pool.as_ref(),
+            hybrid.user_sockets.as_deref().map(Vec::as_slice),
+        )
     } else {
-        copy_peers
+        (
+            &hybrid.bot,
+            hybrid.bot_pool.as_ref(),
+            hybrid.bot_sockets.as_deref().map(Vec::as_slice),
+        )
+    };
+
+    let uploaded = upload_path_with_pool(
+        client,
+        pool,
+        warm_sockets,
+        path,
+        total_u64,
+        total_usize,
+        &file_name,
+        counter,
+        &cancelled,
+        &secrets,
+    )
+    .await?;
+
+    Ok(PreparedHybridUpload {
+        uploaded,
+        size_bytes: total_u64,
+        use_user,
+        path: path.to_path_buf(),
+        caption: caption.to_owned(),
+        as_document: options.as_document,
+        thumbnail_path: options.thumbnail_path,
+    })
+}
+
+/// Commit a [`PreparedHybridUpload`] by sending its Telegram message (and copying to `copy_peers`)
+/// strictly in caller order.
+pub async fn finalize_hybrid_part_send(
+    hybrid: &HybridUploadContext,
+    prepared: PreparedHybridUpload,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    cancelled: &AtomicBool,
+    secrets: &[String],
+) -> Result<(u64, Option<i32>, Vec<Result<(), BotError>>), BotError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(BotError::Upload("Stopped by User!".into()));
+    }
+    if !prepared.use_user {
+        return send_single_to_targets(
+            &hybrid.bot,
+            primary_peer,
+            copy_peers,
+            prepared.uploaded,
+            &prepared.path,
+            &prepared.caption,
+            prepared.as_document,
+            prepared.thumbnail_path.as_deref(),
+            prepared.size_bytes,
+            cancelled,
+            secrets,
+        )
+        .await;
+    }
+
+    let Some((user_client, user_dump_peer, bot_dump_peer)) =
+        hybrid.select_user_route(prepared.size_bytes)
+    else {
+        return Err(BotError::Upload(
+            "user dump route unavailable while finalizing split part".into(),
+        ));
+    };
+    let (uploaded_bytes, dump_msg_id, _) = send_single_to_targets(
+        user_client,
+        user_dump_peer,
+        &[],
+        prepared.uploaded,
+        &prepared.path,
+        &prepared.caption,
+        prepared.as_document,
+        prepared.thumbnail_path.as_deref(),
+        prepared.size_bytes,
+        cancelled,
+        secrets,
+    )
+    .await?;
+
+    let copy_results = copy_hybrid_dump_single(
+        &hybrid.bot,
+        bot_dump_peer,
+        dump_msg_id,
+        copy_peers,
+        &prepared.caption,
+        cancelled,
+        secrets,
+    )
+    .await;
+
+    Ok((uploaded_bytes, dump_msg_id, copy_results))
+}
+
+async fn copy_hybrid_dump_single(
+    bot: &Client,
+    bot_dump_peer: PeerRef,
+    dump_msg_id: Option<i32>,
+    copy_peers: &[PeerRef],
+    caption: &str,
+    cancelled: &AtomicBool,
+    secrets: &[String],
+) -> Vec<Result<(), BotError>> {
+    if copy_peers.is_empty() {
+        return Vec::new();
+    }
+    let Some(mid) = dump_msg_id else {
+        return copy_peers
             .iter()
             .map(|_| {
                 Err(BotError::Upload(
                     "user dump upload returned no message id".into(),
                 ))
             })
-            .collect()
+            .collect();
+    };
+    match fetch_reusable_media_by_ids(bot, bot_dump_peer, &[mid], secrets).await {
+        Ok(medias) => {
+            let first = medias.first().and_then(|m| m.as_ref());
+            copy_single_media_to_peers(bot, first, copy_peers, caption, cancelled, secrets).await
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            copy_peers
+                .iter()
+                .map(|_| Err(BotError::Upload(msg.clone())))
+                .collect()
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_single_to_targets(
+    client: &Client,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    uploaded: grammers_client::media::Uploaded,
+    path: &Path,
+    caption: &str,
+    as_document: bool,
+    thumbnail_path: Option<&Path>,
+    size_bytes: u64,
+    cancelled: &AtomicBool,
+    secrets: &[String],
+) -> Result<(u64, Option<i32>, Vec<Result<(), BotError>>), BotError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(BotError::Upload("Stopped by User!".into()));
+    }
+
+    let msg = build_single_input_message(
+        client,
+        uploaded,
+        path,
+        caption,
+        as_document,
+        thumbnail_path,
+        secrets,
+    )
+    .await;
+
+    let sent_msg = retry_upload_rpc(cancelled, secrets, || {
+        client.send_message(primary_peer, msg.clone())
+    })
+    .await
+    .map_err(|e| {
+        BotError::Upload(format!(
+            "failed to send uploaded file: {}",
+            redact_error(&e, secrets)
+        ))
+    })?;
+    let primary_msg_id = Some(sent_msg.id());
+
+    let copy_results = if copy_peers.is_empty() {
+        Vec::new()
+    } else {
+        let media = sent_msg.media();
+        copy_single_media_to_peers(
+            client,
+            media.as_ref(),
+            copy_peers,
+            caption,
+            cancelled,
+            secrets,
+        )
+        .await
     };
 
-    Ok((uploaded_bytes, dump_msg_id, copy_results))
+    Ok((size_bytes, primary_msg_id, copy_results))
 }
 
 /// Same as [`upload_file_to_targets`], also returning the primary sent Telegram message ID
@@ -761,6 +1009,7 @@ where
     upload_file_internal(
         client,
         None,
+        None,
         primary_peer,
         copy_peers,
         path,
@@ -777,6 +1026,7 @@ where
 async fn upload_file_internal<F, Fut>(
     client: &Client,
     pool: Option<&UploadPoolConfig>,
+    warm_sockets: Option<&[Client]>,
     primary_peer: PeerRef,
     copy_peers: &[PeerRef],
     path: &Path,
@@ -856,6 +1106,7 @@ where
     let upload_result = upload_path_with_pool(
         client,
         pool,
+        warm_sockets,
         path,
         total_u64,
         total_usize,
@@ -870,49 +1121,20 @@ where
     let _ = reporter.await;
 
     let uploaded = upload_result?;
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(BotError::Upload("Stopped by User!".into()));
-    }
-
-    let msg = build_single_input_message(
+    send_single_to_targets(
         client,
+        primary_peer,
+        copy_peers,
         uploaded,
         path,
         caption,
         options.as_document,
         options.thumbnail_path.as_deref(),
+        total_u64,
+        &cancelled,
         &secrets,
     )
-    .await;
-
-    let sent_msg = retry_upload_rpc(&cancelled, &secrets, || {
-        client.send_message(primary_peer, msg.clone())
-    })
     .await
-    .map_err(|e| {
-        BotError::Upload(format!(
-            "failed to send uploaded file: {}",
-            redact_error(&e, &secrets)
-        ))
-    })?;
-    let primary_msg_id = Some(sent_msg.id());
-
-    let copy_results = if copy_peers.is_empty() {
-        Vec::new()
-    } else {
-        let media = sent_msg.media();
-        copy_single_media_to_peers(
-            client,
-            media.as_ref(),
-            copy_peers,
-            caption,
-            &cancelled,
-            &secrets,
-        )
-        .await
-    };
-
-    Ok((total_u64, primary_msg_id, copy_results))
 }
 
 /// Maximum items allowed in a single Telegram media album.
@@ -989,6 +1211,7 @@ where
         let (total_all, sent_msgs) = upload_media_group_raw(
             &hybrid.bot,
             hybrid.bot_pool.as_ref(),
+            hybrid.bot_sockets.as_deref().map(Vec::as_slice),
             primary_peer,
             items,
             cancelled,
@@ -1021,6 +1244,7 @@ where
     let (total_all, sent_ids) = upload_media_group_send_only(
         user_client,
         hybrid.user_pool.as_ref(),
+        hybrid.user_sockets.as_deref().map(Vec::as_slice),
         user_dump_peer,
         items,
         cancelled,
@@ -1129,6 +1353,7 @@ where
     let (total_all, sent_msgs) = upload_media_group_raw(
         client,
         None,
+        None,
         primary_peer,
         items,
         cancelled,
@@ -1159,9 +1384,11 @@ where
     Ok((total_all, primary_msg_id, copy_results))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_media_group_send_only<F, Fut>(
     client: &Client,
     pool: Option<&UploadPoolConfig>,
+    warm_sockets: Option<&[Client]>,
     primary_peer: PeerRef,
     items: &[AlbumItem],
     cancelled: Arc<AtomicBool>,
@@ -1178,6 +1405,7 @@ where
     let (total_all, sent_msgs) = upload_media_group_raw(
         client,
         pool,
+        warm_sockets,
         primary_peer,
         items,
         cancelled,
@@ -1189,9 +1417,11 @@ where
     Ok((total_all, ids))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_media_group_raw<F, Fut>(
     client: &Client,
     pool: Option<&UploadPoolConfig>,
+    warm_sockets: Option<&[Client]>,
     primary_peer: PeerRef,
     items: &[AlbumItem],
     cancelled: Arc<AtomicBool>,
@@ -1307,6 +1537,7 @@ where
         let uploaded = match upload_path_with_pool(
             client,
             pool,
+            warm_sockets,
             &item.path,
             sz,
             sz_usize,
