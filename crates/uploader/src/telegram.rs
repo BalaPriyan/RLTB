@@ -19,6 +19,8 @@ use mltb_telegram::{flood_wait_delay, parse_flood_wait_secs};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, ReadBuf};
 
+use crate::parallel_mtproto::{BIG_FILE_THRESHOLD, UploadPoolConfig, upload_big_file_parallel};
+
 /// Snapshot emitted during file upload.
 #[derive(Debug, Clone, Copy)]
 pub struct UploadProgress {
@@ -313,6 +315,82 @@ where
     }
 }
 
+/// Stream `path` onto Telegram using `upload_big_file_parallel` when `total_u64 > 10 MiB`
+/// and `pool` has `connections > 1`, or fallback to `client.upload_stream` with retry on
+/// transient MTProto/FloodWait errors.
+#[allow(clippy::too_many_arguments)]
+async fn upload_path_with_pool(
+    client: &Client,
+    pool: Option<&UploadPoolConfig>,
+    path: &Path,
+    total_u64: u64,
+    total_usize: usize,
+    file_name: &str,
+    counter: Arc<AtomicU64>,
+    cancelled: &Arc<AtomicBool>,
+    secrets: &[String],
+) -> Result<grammers_client::media::Uploaded, BotError> {
+    if total_u64 > BIG_FILE_THRESHOLD
+        && let Some(pool_cfg) = pool
+        && pool_cfg.connections > 1
+    {
+        return upload_big_file_parallel(
+            pool_cfg, path, total_u64, file_name, counter, cancelled, secrets,
+        )
+        .await;
+    }
+
+    let mut upload_attempt = 0usize;
+    loop {
+        counter.store(0, Ordering::Relaxed);
+        let file = File::open(path)
+            .await
+            .map_err(|e| BotError::Upload(format!("cannot open file: {e}")))?;
+        let mut reader = ProgressReader::new(file, Arc::clone(&counter));
+        let attempt_res = tokio::select! {
+            res = client.upload_stream(&mut reader, total_usize, file_name.to_owned()) => {
+                res.map_err(|e| {
+                    BotError::Upload(format!(
+                        "MTProto upload failed: {}",
+                        redact_error(&e, secrets)
+                    ))
+                })
+            }
+            () = wait_cancelled(Arc::clone(cancelled)) => {
+                Err(BotError::Upload("Stopped by User!".into()))
+            }
+        };
+        match attempt_res {
+            Ok(u) => return Ok(u),
+            Err(err) => {
+                if cancelled.load(Ordering::Relaxed) || upload_attempt >= MAX_UPLOAD_RPC_RETRIES {
+                    return Err(err);
+                }
+                let err_s = err.to_string();
+                let delay = if let Some(wait_secs) = parse_flood_wait_secs(&err_s)
+                    && wait_secs <= MAX_UPLOAD_FLOOD_WAIT_SECS
+                {
+                    flood_wait_delay(wait_secs)
+                } else if is_transient_upload_error(&err_s) {
+                    Duration::from_secs(2 * u64::try_from(upload_attempt + 1).unwrap_or(1))
+                } else {
+                    return Err(err);
+                };
+                upload_attempt += 1;
+                tracing::warn!(
+                    attempt = upload_attempt,
+                    delay_secs = delay.as_secs(),
+                    error = %err_s,
+                    "recoverable upload_stream failure; retrying"
+                );
+                if !sleep_or_cancel(delay, cancelled).await {
+                    return Err(BotError::Upload("Stopped by User!".into()));
+                }
+            }
+        }
+    }
+}
+
 /// Configuration for hybrid bot + Premium user-session MTProto uploads (`<= 4000 MiB`).
 ///
 /// Files fitting within `bot_max_bytes` (`2000 MiB`) always upload via `bot`. Larger files
@@ -322,6 +400,8 @@ where
 pub struct HybridUploadContext {
     pub bot: Client,
     pub user: Option<Client>,
+    pub bot_pool: Option<UploadPoolConfig>,
+    pub user_pool: Option<UploadPoolConfig>,
     pub user_dump_peer: Option<PeerRef>,
     pub bot_dump_peer: Option<PeerRef>,
     pub user_is_premium: bool,
@@ -584,8 +664,9 @@ where
     let total_u64 = meta.len();
     let Some((user_client, user_dump_peer, bot_dump_peer)) = hybrid.select_user_route(total_u64)
     else {
-        return upload_file_to_targets_with_id(
+        return upload_file_internal(
             &hybrid.bot,
+            hybrid.bot_pool.as_ref(),
             primary_peer,
             copy_peers,
             path,
@@ -604,6 +685,7 @@ where
     let cancel_copy = Arc::clone(&cancelled);
     let (uploaded_bytes, dump_msg_id, _) = upload_file_internal(
         user_client,
+        hybrid.user_pool.as_ref(),
         user_dump_peer,
         &[],
         path,
@@ -678,6 +760,7 @@ where
 {
     upload_file_internal(
         client,
+        None,
         primary_peer,
         copy_peers,
         path,
@@ -693,6 +776,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn upload_file_internal<F, Fut>(
     client: &Client,
+    pool: Option<&UploadPoolConfig>,
     primary_peer: PeerRef,
     copy_peers: &[PeerRef],
     path: &Path,
@@ -769,56 +853,18 @@ where
         }
     });
 
-    let mut upload_attempt = 0usize;
-    let upload_result = loop {
-        counter.store(0, Ordering::Relaxed);
-        let file = match File::open(path).await {
-            Ok(f) => f,
-            Err(e) => break Err(BotError::Upload(format!("cannot open file: {e}"))),
-        };
-        let mut reader = ProgressReader::new(file, Arc::clone(&counter));
-        let attempt_res = tokio::select! {
-            res = client.upload_stream(&mut reader, total_usize, file_name.clone()) => {
-                res.map_err(|e| {
-                    BotError::Upload(format!(
-                        "MTProto upload failed: {}",
-                        redact_error(&e, &secrets)
-                    ))
-                })
-            }
-            () = wait_cancelled(Arc::clone(&cancelled)) => {
-                Err(BotError::Upload("Stopped by User!".into()))
-            }
-        };
-        match attempt_res {
-            Ok(u) => break Ok(u),
-            Err(err) => {
-                if cancelled.load(Ordering::Relaxed) || upload_attempt >= MAX_UPLOAD_RPC_RETRIES {
-                    break Err(err);
-                }
-                let err_s = err.to_string();
-                let delay = if let Some(wait_secs) = parse_flood_wait_secs(&err_s)
-                    && wait_secs <= MAX_UPLOAD_FLOOD_WAIT_SECS
-                {
-                    flood_wait_delay(wait_secs)
-                } else if is_transient_upload_error(&err_s) {
-                    Duration::from_secs(2 * u64::try_from(upload_attempt + 1).unwrap_or(1))
-                } else {
-                    break Err(err);
-                };
-                upload_attempt += 1;
-                tracing::warn!(
-                    attempt = upload_attempt,
-                    delay_secs = delay.as_secs(),
-                    error = %err_s,
-                    "recoverable upload_stream failure; retrying"
-                );
-                if !sleep_or_cancel(delay, &cancelled).await {
-                    break Err(BotError::Upload("Stopped by User!".into()));
-                }
-            }
-        }
-    };
+    let upload_result = upload_path_with_pool(
+        client,
+        pool,
+        path,
+        total_u64,
+        total_usize,
+        &file_name,
+        Arc::clone(&counter),
+        &cancelled,
+        &secrets,
+    )
+    .await;
 
     let _ = stop_tx.send(());
     let _ = reporter.await;
@@ -939,21 +985,42 @@ where
     }
     let Some((user_client, user_dump_peer, bot_dump_peer)) = hybrid.select_user_route(max_item)
     else {
-        return upload_media_group_to_targets_with_id(
+        let cancel_copy = Arc::clone(&cancelled);
+        let (total_all, sent_msgs) = upload_media_group_raw(
             &hybrid.bot,
+            hybrid.bot_pool.as_ref(),
             primary_peer,
-            copy_peers,
             items,
             cancelled,
-            secrets,
+            &secrets,
             on_progress,
         )
-        .await;
+        .await?;
+        let primary_msg_id = sent_msgs.iter().flatten().next().map(|m| m.id());
+        let copy_results = if copy_peers.is_empty() {
+            Vec::new()
+        } else {
+            let reusable: Vec<(String, grammers_client::media::Media)> = sent_msgs
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, maybe_msg)| {
+                    let m = maybe_msg?.media()?;
+                    let cap = items
+                        .get(idx)
+                        .map(|it| it.caption.clone())
+                        .unwrap_or_default();
+                    Some((cap, m))
+                })
+                .collect();
+            copy_album_to_peers(&hybrid.bot, &reusable, copy_peers, &cancel_copy, &secrets).await
+        };
+        return Ok((total_all, primary_msg_id, copy_results));
     };
 
     let cancel_copy = Arc::clone(&cancelled);
     let (total_all, sent_ids) = upload_media_group_send_only(
         user_client,
+        hybrid.user_pool.as_ref(),
         user_dump_peer,
         items,
         cancelled,
@@ -1061,6 +1128,7 @@ where
     let cancel_copy = Arc::clone(&cancelled);
     let (total_all, sent_msgs) = upload_media_group_raw(
         client,
+        None,
         primary_peer,
         items,
         cancelled,
@@ -1093,6 +1161,7 @@ where
 
 async fn upload_media_group_send_only<F, Fut>(
     client: &Client,
+    pool: Option<&UploadPoolConfig>,
     primary_peer: PeerRef,
     items: &[AlbumItem],
     cancelled: Arc<AtomicBool>,
@@ -1106,15 +1175,23 @@ where
     if items.is_empty() {
         return Ok((0, Vec::new()));
     }
-    let (total_all, sent_msgs) =
-        upload_media_group_raw(client, primary_peer, items, cancelled, secrets, on_progress)
-            .await?;
+    let (total_all, sent_msgs) = upload_media_group_raw(
+        client,
+        pool,
+        primary_peer,
+        items,
+        cancelled,
+        secrets,
+        on_progress,
+    )
+    .await?;
     let ids = sent_msgs.into_iter().flatten().map(|m| m.id()).collect();
     Ok((total_all, ids))
 }
 
 async fn upload_media_group_raw<F, Fut>(
     client: &Client,
+    pool: Option<&UploadPoolConfig>,
     primary_peer: PeerRef,
     items: &[AlbumItem],
     cancelled: Arc<AtomicBool>,
@@ -1225,61 +1302,26 @@ where
                     .unwrap_or_else(|| "media.bin".to_owned())
             });
 
-        let mut upload_attempt = 0usize;
-        let uploaded = loop {
-            let file = match File::open(&item.path).await {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = stop_tx.send(());
-                    let _ = reporter.await;
-                    return Err(BotError::Upload(format!("cannot open file: {e}")));
-                }
-            };
-            let counter = Arc::new(AtomicU64::new(0));
-            *cur_item_counter.write().await = Arc::clone(&counter);
-            let mut reader = ProgressReader::new(file, Arc::clone(&counter));
-            let attempt_res = tokio::select! {
-                res = client.upload_stream(&mut reader, sz_usize, fname.clone()) => {
-                    res.map_err(|e| BotError::Upload(format!("MTProto upload failed: {}", redact_error(&e, secrets))))
-                }
-                () = wait_cancelled(Arc::clone(&cancelled)) => {
-                    Err(BotError::Upload("Stopped by User!".into()))
-                }
-            };
-            match attempt_res {
-                Ok(u) => break u,
-                Err(err) => {
-                    if cancelled.load(Ordering::Relaxed) || upload_attempt >= MAX_UPLOAD_RPC_RETRIES
-                    {
-                        let _ = stop_tx.send(());
-                        let _ = reporter.await;
-                        return Err(err);
-                    }
-                    let err_s = err.to_string();
-                    let delay = if let Some(wait_secs) = parse_flood_wait_secs(&err_s)
-                        && wait_secs <= MAX_UPLOAD_FLOOD_WAIT_SECS
-                    {
-                        flood_wait_delay(wait_secs)
-                    } else if is_transient_upload_error(&err_s) {
-                        Duration::from_secs(2 * u64::try_from(upload_attempt + 1).unwrap_or(1))
-                    } else {
-                        let _ = stop_tx.send(());
-                        let _ = reporter.await;
-                        return Err(err);
-                    };
-                    upload_attempt += 1;
-                    tracing::warn!(
-                        attempt = upload_attempt,
-                        delay_secs = delay.as_secs(),
-                        error = %err_s,
-                        "recoverable album item upload_stream failure; retrying"
-                    );
-                    if !sleep_or_cancel(delay, &cancelled).await {
-                        let _ = stop_tx.send(());
-                        let _ = reporter.await;
-                        return Err(BotError::Upload("Stopped by User!".into()));
-                    }
-                }
+        let counter = Arc::new(AtomicU64::new(0));
+        *cur_item_counter.write().await = Arc::clone(&counter);
+        let uploaded = match upload_path_with_pool(
+            client,
+            pool,
+            &item.path,
+            sz,
+            sz_usize,
+            &fname,
+            Arc::clone(&counter),
+            &cancelled,
+            secrets,
+        )
+        .await
+        {
+            Ok(u) => u,
+            Err(err) => {
+                let _ = stop_tx.send(());
+                let _ = reporter.await;
+                return Err(err);
             }
         };
 

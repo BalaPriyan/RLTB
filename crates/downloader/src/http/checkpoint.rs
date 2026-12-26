@@ -105,7 +105,11 @@ impl CheckpointMeta {
         {
             return false;
         }
-        !(self.etag.is_none() && self.last_modified.is_none() && self.url != probe.final_url)
+        let sanitized = mltb_security::sanitize_url_for_log(&probe.final_url);
+        !(self.etag.is_none()
+            && self.last_modified.is_none()
+            && self.url != sanitized
+            && self.url != probe.final_url)
     }
 
     /// Encode metadata to JSON.
@@ -185,18 +189,20 @@ mod tests {
     #[test]
     fn checkpoint_roundtrips_and_validates_etag() {
         let meta = CheckpointMeta {
-            url: "https://example.com/a.bin".into(),
+            url: mltb_security::sanitize_url_for_log("https://u:pw@example.com/a.bin?tok=1"),
             total_size: 1000,
             etag: Some("\"abc\"".into()),
             last_modified: None,
             segments: 4,
             completed: vec![250, 120, 0, 0],
         };
+        assert!(!meta.url.contains("pw"));
+        assert!(!meta.url.contains("tok=1"));
         let decoded = CheckpointMeta::from_json(&meta.to_json()).unwrap();
         assert_eq!(decoded, meta);
 
         let matching = ProbeResult {
-            final_url: "https://example.com/a.bin".into(),
+            final_url: "https://u:pw@example.com/a.bin?tok=1".into(),
             total_size: Some(1000),
             accept_ranges: true,
             etag: Some("\"abc\"".into()),
@@ -206,6 +212,12 @@ mod tests {
         };
         assert!(meta.matches_probe(&matching, 4));
         assert!(!meta.matches_probe(&matching, 2));
+
+        let no_etag = CheckpointMeta {
+            etag: None,
+            ..meta.clone()
+        };
+        assert!(no_etag.matches_probe(&matching, 4));
 
         let changed = ProbeResult {
             etag: Some("\"xyz\"".into()),

@@ -14,6 +14,9 @@ use grammers_session::types::PeerRef;
 use mltb_config::Config;
 use mltb_security::redact_error;
 use mltb_telegram::build_user_memory_session;
+use mltb_uploader::parallel_mtproto::{
+    UploadPoolConfig, export_upload_session_data, upload_connections_from_env,
+};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -24,6 +27,7 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(20);
 /// Live runtime handle for the optional `USER_SESSION_STRING` MTProto user account.
 pub struct UserSessionHandle {
     pub client: Client,
+    pub upload_pool: Option<UploadPoolConfig>,
     pool_handle: SenderPoolFatHandle,
     pool_task: Mutex<Option<JoinHandle<()>>>,
     pub is_premium: bool,
@@ -163,10 +167,17 @@ pub async fn connect_user_session(
 
     let is_premium = matches!(&me.raw, tl::enums::User::User(u) if u.premium);
     let user_id = me.id().bot_api_dialog_id().unwrap_or(0);
+    let connections = upload_connections_from_env();
+    let upload_pool = export_upload_session_data(&*session).map(|session_data| UploadPoolConfig {
+        api_id: config.telegram_api,
+        session_data,
+        connections,
+    });
     if is_premium {
         info!(
             user_id,
             format = ?format,
+            upload_connections = connections,
             max_split_bytes = mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES,
             "Connected Telegram Premium user session (4000 MiB hybrid upload enabled via LEECH_DUMP_CHAT)."
         );
@@ -181,6 +192,7 @@ pub async fn connect_user_session(
 
     Some(Arc::new(UserSessionHandle {
         client,
+        upload_pool,
         pool_handle: handle,
         pool_task: Mutex::new(Some(pool_task)),
         is_premium,

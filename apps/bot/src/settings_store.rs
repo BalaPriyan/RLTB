@@ -51,6 +51,8 @@ const BOT_VAR_KEYS: &[&str] = &[
     "QUEUE_ALL",
     "QUEUE_DOWNLOAD",
     "QUEUE_UPLOAD",
+    "BOT_MAX_TASKS",
+    "USER_MAX_TASKS",
     "RSS_DELAY",
     "RSS_CHAT",
 ];
@@ -105,6 +107,8 @@ pub struct RuntimeSettings {
     pub queue_all: usize,
     pub queue_download: usize,
     pub queue_upload: usize,
+    pub bot_max_tasks: usize,
+    pub user_max_tasks: usize,
     pub incomplete_task_notifier: bool,
     pub rss_delay: u64,
     pub rss_chat: i64,
@@ -159,6 +163,8 @@ impl RuntimeSettings {
             "QUEUE_ALL": i64::try_from(self.queue_all).unwrap_or(0),
             "QUEUE_DOWNLOAD": i64::try_from(self.queue_download).unwrap_or(0),
             "QUEUE_UPLOAD": i64::try_from(self.queue_upload).unwrap_or(0),
+            "BOT_MAX_TASKS": i64::try_from(self.bot_max_tasks).unwrap_or(0),
+            "USER_MAX_TASKS": i64::try_from(self.user_max_tasks).unwrap_or(0),
             "INCOMPLETE_TASK_NOTIFIER": self.incomplete_task_notifier,
             "RSS_DELAY": i64::try_from(self.rss_delay).unwrap_or(600),
             "RSS_CHAT": self.rss_chat,
@@ -392,6 +398,7 @@ pub struct SettingsStore {
     dm_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
     bot_username: RwLock<String>,
     session: RwLock<Option<Arc<mltb_telegram::MongoSession>>>,
+    bot_upload_pool: RwLock<Option<mltb_uploader::parallel_mtproto::UploadPoolConfig>>,
     queues: RwLock<Option<crate::transfer_opts::QueueLimits>>,
     task_limits: RwLock<(usize, usize)>,
     has_user_session: std::sync::atomic::AtomicBool,
@@ -411,14 +418,15 @@ impl SettingsStore {
     ) -> Self {
         Self {
             baseline: initial.clone(),
+            task_limits: RwLock::new((initial.user_max_tasks, initial.bot_max_tasks)),
             global: RwLock::new(initial),
             users: RwLock::new(HashMap::new()),
             dm_started: RwLock::new(HashSet::new()),
             dm_peers: RwLock::new(HashMap::new()),
             bot_username: RwLock::new(String::new()),
             session: RwLock::new(None),
+            bot_upload_pool: RwLock::new(None),
             queues: RwLock::new(None),
-            task_limits: RwLock::new((0, 0)),
             has_user_session: std::sync::atomic::AtomicBool::new(false),
             db,
             status_ui,
@@ -453,6 +461,21 @@ impl SettingsStore {
     /// Attach the persistent `MongoSession` so `LEECH_DUMP_CHAT` resolves across restarts.
     pub async fn set_session(&self, session: Arc<mltb_telegram::MongoSession>) {
         *self.session.write().await = Some(session);
+    }
+
+    /// Store the multi-connection MTProto upload pool config for bot uploads.
+    pub async fn set_bot_upload_pool(
+        &self,
+        pool: Option<mltb_uploader::parallel_mtproto::UploadPoolConfig>,
+    ) {
+        *self.bot_upload_pool.write().await = pool;
+    }
+
+    /// Return the configured multi-connection MTProto upload pool for bot uploads, if any.
+    pub async fn bot_upload_pool(
+        &self,
+    ) -> Option<mltb_uploader::parallel_mtproto::UploadPoolConfig> {
+        self.bot_upload_pool.read().await.clone()
     }
 
     /// Attach live [`crate::transfer_opts::QueueLimits`] so `/bsetting` updates take effect immediately.
@@ -759,6 +782,26 @@ impl SettingsStore {
                 g.queue_upload = n;
                 n.to_string()
             }
+            "BOT_MAX_TASKS" => {
+                let n = if val == "-" {
+                    0
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter integer >= 0 (0 or - = unlimited)".to_owned())?
+                };
+                g.bot_max_tasks = n;
+                n.to_string()
+            }
+            "USER_MAX_TASKS" => {
+                let n = if val == "-" {
+                    0
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter integer >= 0 (0 or - = unlimited)".to_owned())?
+                };
+                g.user_max_tasks = n;
+                n.to_string()
+            }
             "RSS_DELAY" => {
                 let n = val
                     .parse::<u64>()
@@ -781,12 +824,17 @@ impl SettingsStore {
         };
         let doc = g.to_doc();
         let (qa, qd, qu) = (g.queue_all, g.queue_download, g.queue_upload);
+        let (umax, bmax) = (g.user_max_tasks, g.bot_max_tasks);
         let update_queues = matches!(key, "QUEUE_ALL" | "QUEUE_DOWNLOAD" | "QUEUE_UPLOAD");
+        let update_limits = matches!(key, "BOT_MAX_TASKS" | "USER_MAX_TASKS");
         let truncate_tasks = key == "INCOMPLETE_TASK_NOTIFIER" && !g.incomplete_task_notifier;
         drop(g);
 
         if update_queues && let Some(q) = self.queues.read().await.as_ref() {
             q.set_limits(qa, qd, qu);
+        }
+        if update_limits {
+            *self.task_limits.write().await = (umax, bmax);
         }
 
         if let Some(db) = &self.db {
@@ -830,6 +878,8 @@ impl SettingsStore {
             "QUEUE_ALL" => g.queue_all.to_string(),
             "QUEUE_DOWNLOAD" => g.queue_download.to_string(),
             "QUEUE_UPLOAD" => g.queue_upload.to_string(),
+            "BOT_MAX_TASKS" => g.bot_max_tasks.to_string(),
+            "USER_MAX_TASKS" => g.user_max_tasks.to_string(),
             "RSS_DELAY" => g.rss_delay.to_string(),
             "RSS_CHAT" => g.rss_chat.to_string(),
             _ => return None,
@@ -920,6 +970,7 @@ impl SettingsStore {
         if let Some(q) = self.queues.read().await.as_ref() {
             q.set_limits(base.queue_all, base.queue_download, base.queue_upload);
         }
+        *self.task_limits.write().await = (base.user_max_tasks, base.bot_max_tasks);
         *self.global.write().await = base.clone();
         if let Some(db) = &self.db
             && let Err(err) = db.update_config(base.to_doc()).await
@@ -1642,9 +1693,15 @@ impl SettingsStore {
                 let menu_msg = query.load_message().await.ok().map(Box::new);
                 let _ = query.answer().send().await;
                 let prompt = "Send a photo/image (≤ 5 MiB) to set your custom thumbnail, or send <code>-</code> to clear it (60s timeout):";
+                let mut bm = ButtonMaker::new();
+                bm.data_button(
+                    mltb_core::ui().get("buttons.cancel"),
+                    format!("us:cx:{clicker}"),
+                    ButtonPosition::Body,
+                );
                 let prompt_msg = query
                     .answer()
-                    .reply(html_message(prompt))
+                    .reply(html_message(prompt).reply_markup(bm.build_menu(1, 1, 1)))
                     .await
                     .ok()
                     .map(Box::new);
@@ -1682,7 +1739,23 @@ impl SettingsStore {
                 let prompt = format!(
                     "Send value for your <code>{key}</code> (60s timeout, send <code>-</code> to reset to default):{extra_hint}"
                 );
-                let _ = query.answer().reply(html_message(&prompt)).await;
+                let mut bm = ButtonMaker::new();
+                bm.data_button(
+                    mltb_core::ui().get("buttons.cancel"),
+                    format!("us:cx:{clicker}"),
+                    ButtonPosition::Body,
+                );
+                let _ = query
+                    .answer()
+                    .reply(html_message(&prompt).reply_markup(bm.build_menu(1, 1, 1)))
+                    .await;
+            }
+            "cx" => {
+                self.clear_prompt(chat_id, clicker).await;
+                let _ = query.answer().send().await;
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.delete().await;
+                }
             }
             _ => {
                 let _ = query.answer().send().await;
@@ -1848,6 +1921,8 @@ mod tests {
             queue_all: 0,
             queue_download: 0,
             queue_upload: 0,
+            bot_max_tasks: 0,
+            user_max_tasks: 0,
             incomplete_task_notifier: false,
             rss_delay: 600,
             rss_chat: 0,
@@ -1982,5 +2057,41 @@ mod tests {
         let (t1, _) = SettingsStore::bot_vars_page(1, true);
         assert!(t1.contains("Page: <code>1</code>"));
         assert!(t1.contains("State: <code>edit</code>"));
+    }
+
+    #[tokio::test]
+    async fn live_task_limits_update_via_apply_bot_setting_and_reset() {
+        let tasks = Arc::new(mltb_scheduler::TaskManager::new());
+        let ui = Arc::new(StatusUi::new(
+            tasks,
+            std::time::Instant::now(),
+            std::time::Duration::from_secs(3),
+            4,
+            Arc::from([]),
+        ));
+        let mut init = sample_global();
+        init.user_max_tasks = 2;
+        init.bot_max_tasks = 5;
+        let store = SettingsStore::new(init, None, ui, Arc::from([]));
+        assert_eq!(store.task_limits().await, (2, 5));
+
+        assert_eq!(
+            store
+                .apply_bot_setting("USER_MAX_TASKS", "4")
+                .await
+                .unwrap(),
+            "4"
+        );
+        assert_eq!(
+            store
+                .apply_bot_setting("BOT_MAX_TASKS", "10")
+                .await
+                .unwrap(),
+            "10"
+        );
+        assert_eq!(store.task_limits().await, (4, 10));
+
+        store.reset_bot_settings().await;
+        assert_eq!(store.task_limits().await, (2, 5));
     }
 }

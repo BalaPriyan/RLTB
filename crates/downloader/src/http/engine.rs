@@ -188,8 +188,9 @@ impl HttpDownloader {
             DownloadMode::SingleStream
         };
 
+        let safe_probe_url = mltb_security::sanitize_url_for_log(&probe.final_url);
         info!(
-            url = %probe.final_url,
+            url = %safe_probe_url,
             size = ?probe.total_size,
             ranges = probe.accept_ranges,
             mode = ?mode,
@@ -283,7 +284,7 @@ impl HttpDownloader {
             drop(file);
             let zeros = vec![0u64; segments.len()];
             let initial_meta = CheckpointMeta {
-                url: probe.final_url.clone(),
+                url: mltb_security::sanitize_url_for_log(&probe.final_url),
                 total_size,
                 etag: probe.etag.clone(),
                 last_modified: probe.last_modified.clone(),
@@ -335,7 +336,7 @@ impl HttpDownloader {
         let ckpt_counters = Arc::clone(&seg_counters);
         let ckpt_path = meta_file.clone();
         let ckpt_base = CheckpointMeta {
-            url: probe.final_url.clone(),
+            url: mltb_security::sanitize_url_for_log(&probe.final_url),
             total_size,
             etag: probe.etag.clone(),
             last_modified: probe.last_modified.clone(),
@@ -433,7 +434,7 @@ impl HttpDownloader {
         if let Some(err) = first_err {
             // Persist exact finished byte offsets so retrying resumes cleanly.
             let snapshot = CheckpointMeta {
-                url: probe.final_url.clone(),
+                url: mltb_security::sanitize_url_for_log(&probe.final_url),
                 total_size,
                 etag: probe.etag.clone(),
                 last_modified: probe.last_modified.clone(),
@@ -487,7 +488,7 @@ impl HttpDownloader {
         let stage = staging_path(target);
         let meta_file = checkpoint_path(target);
         let expected_meta = CheckpointMeta {
-            url: probe.final_url.clone(),
+            url: mltb_security::sanitize_url_for_log(&probe.final_url),
             total_size: probe.total_size.unwrap_or(0),
             etag: probe.etag.clone(),
             last_modified: probe.last_modified.clone(),

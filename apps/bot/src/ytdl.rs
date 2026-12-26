@@ -22,12 +22,8 @@ use mltb_downloader::rdlp::{
 };
 use mltb_macros::format_duration_compact;
 use mltb_scheduler::{TaskRecord, TaskStatus};
-use mltb_security::{AccessPolicy, redact_error};
+use mltb_security::AccessPolicy;
 use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
-use mltb_uploader::telegram::{
-    AlbumItem, HybridUploadContext, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error,
-    upload_file_hybrid_with_id, upload_media_group_hybrid_with_id,
-};
 use rdlp::Extracted;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::time::timeout;
@@ -40,6 +36,9 @@ use crate::transfer_opts::{
     check_upload_capability, completion_markup, dm_start_markup, dump_message_link,
     ensure_dm_started, is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption,
     resolve_upload_targets, split_file_if_needed_with_progress,
+};
+use crate::upload_runner::{
+    PreparedUploadItem, UploadRunOutcome, execute_hybrid_upload, resolve_dump_peers,
 };
 use crate::user_client::UserSessionHandle;
 
@@ -707,21 +706,15 @@ impl YtdlManager {
             .effective_for_user(session.owner_user_id)
             .await;
 
-        let dump_configured = effective_settings.leech_dump_chat != 0
-            && effective_settings.leech_dump_chat != session.owner_user_id.unwrap_or(0);
-        let pre_bot_dump_peer = self
-            .settings_store
-            .resolve_dump_peer(effective_settings.leech_dump_chat, &self.known_peers)
-            .await;
-        let pre_user_dump_peer = match &self.user_session {
-            Some(us) if dump_configured && us.is_premium => {
-                us.resolve_dump_peer(effective_settings.leech_dump_chat)
-                    .await
-            }
-            _ => None,
-        };
-        let dump_ready =
-            dump_configured && pre_bot_dump_peer.is_some() && pre_user_dump_peer.is_some();
+        let pre_dump = resolve_dump_peers(
+            &self.settings_store,
+            self.user_session.as_deref(),
+            &self.known_peers,
+            effective_settings.leech_dump_chat,
+            session.owner_user_id,
+            has_user_session,
+        )
+        .await;
 
         // Pre-flight upload capability + disk check BEFORE spawning rdlp download.
         let est_size = estimate_selected_format_size(&info, &qual);
@@ -729,8 +722,8 @@ impl YtdlManager {
             est_size.as_ref().map(std::slice::from_ref),
             effective_settings.leech_split_size,
             has_user_session,
-            dump_configured,
-            dump_ready,
+            pre_dump.dump_configured,
+            pre_dump.dump_ready,
         ) {
             let _ = cmd_msg.reply(html_message(&escape_html(&err))).await;
             return;
@@ -1066,42 +1059,22 @@ impl YtdlManager {
                 return;
             }
         };
-        let dump_peer = match pre_bot_dump_peer {
-            Some(p) => Some(p),
-            None => {
-                self.settings_store
-                    .resolve_dump_peer(effective_settings.leech_dump_chat, &self.known_peers)
-                    .await
-            }
-        };
-        let user_dump_peer = match pre_user_dump_peer {
-            Some(p) => Some(p),
-            None if dump_configured && has_user_session => match &self.user_session {
-                Some(us) => {
-                    us.resolve_dump_peer(effective_settings.leech_dump_chat)
-                        .await
-                }
-                None => None,
-            },
-            None => None,
-        };
-        let hybrid_upload_ctx = HybridUploadContext {
-            bot: client.clone(),
-            user: self.user_session.as_ref().map(|u| u.client.clone()),
-            user_dump_peer,
-            bot_dump_peer: dump_peer,
-            user_is_premium: has_user_session,
-            bot_max_bytes: mltb_config::MAX_BOT_UPLOAD_BYTES,
-        };
-        let active_max_file_bytes = if has_user_session
-            && dump_configured
-            && dump_peer.is_some()
-            && user_dump_peer.is_some()
+        let dump = if pre_dump.bot_dump_peer.is_some()
+            && (!pre_dump.dump_configured || pre_dump.dump_ready)
         {
-            mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES
+            pre_dump
         } else {
-            mltb_config::MAX_BOT_UPLOAD_BYTES
+            resolve_dump_peers(
+                &self.settings_store,
+                self.user_session.as_deref(),
+                &self.known_peers,
+                effective_settings.leech_dump_chat,
+                session.owner_user_id,
+                has_user_session,
+            )
+            .await
         };
+        let dump_peer = dump.bot_dump_peer;
         if effective_settings.leech_dump_chat != 0 && dump_peer.is_none() {
             warn!(
                 dump_chat = effective_settings.leech_dump_chat,
@@ -1146,248 +1119,84 @@ impl YtdlManager {
             .tasks
             .set_status(task_id, TaskStatus::Upload, true)
             .await;
-        self.status_ui.tasks.set_tool(task_id, "grammers").await;
         self.status_ui
             .tasks
             .update_progress(task_id, 0, Some(downloaded.file_size), 0.0, None)
             .await;
-        self.status_ui.update_status(chat_id, true).await;
 
         let total_parts = parts.len();
-        let mut uploaded_bytes = 0u64;
-        let mut first_dump_msg_id: Option<i32> = None;
-        let mut upload_err: Option<String> = None;
-        let mut dm_unreachable = false;
-        let mut dm_copy_err: Option<String> = None;
-        if total_parts > 1 && effective_settings.media_group {
-            let mut album_items = Vec::with_capacity(total_parts);
-            for (idx, part_path) in parts.iter().enumerate() {
-                let part_base = part_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "media.bin".to_owned());
-                let final_name = apply_prefix(
-                    &apply_name_substitute(&part_base, &effective_settings.name_substitute),
-                    &effective_settings.leech_filename_prefix,
-                );
-                let part_size = tokio::fs::metadata(part_path)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(downloaded.file_size);
-                let size_str = format_bytes(part_size);
-                let part_label = format!("{display_title} ({}/{total_parts})", idx + 1);
-                let caption = if !effective_settings.leech_caption.trim().is_empty() {
-                    render_leech_caption(
-                        &effective_settings.leech_caption,
-                        &final_name,
-                        &size_str,
-                        idx + 1,
-                        total_parts,
-                    )
-                } else {
-                    tpl.render(
-                        "ytdl.upload_caption",
-                        &[
-                            ("title", &part_label),
-                            ("size", &size_str),
-                            ("format", &qual),
-                        ],
-                    )
-                };
-                album_items.push(AlbumItem {
-                    path: part_path.clone(),
-                    caption,
-                    file_name: Some(final_name),
-                    as_document: effective_settings.as_document || was_split,
-                    max_file_bytes: Some(active_max_file_bytes),
-                    thumbnail_path: effective_settings.thumbnail_path.clone(),
-                });
-            }
-            for (chunk_idx, chunk) in album_items.chunks(MAX_ALBUM_ITEMS).enumerate() {
-                if total_parts > 1 {
-                    let cur_part = ((chunk_idx + 1) * MAX_ALBUM_ITEMS).min(total_parts);
-                    self.status_ui
-                        .tasks
-                        .set_parts(task_id, cur_part, total_parts)
-                        .await;
-                    self.status_ui.update_status(chat_id, true).await;
-                }
-                let up_tasks = Arc::clone(&self.status_ui.tasks);
-                let up_status_ui = Arc::clone(&self.status_ui);
-                let up_cancelled = Arc::clone(&cancelled);
-                match upload_media_group_hybrid_with_id(
-                    &hybrid_upload_ctx,
-                    primary_peer,
-                    copy_peers,
-                    chunk,
-                    up_cancelled,
-                    Arc::clone(&self.secrets),
-                    move |p| {
-                        let tasks = Arc::clone(&up_tasks);
-                        let status_ui = Arc::clone(&up_status_ui);
-                        async move {
-                            tasks
-                                .update_progress(
-                                    task_id,
-                                    p.uploaded,
-                                    Some(p.total),
-                                    p.speed_bps,
-                                    p.eta_secs,
-                                )
-                                .await;
-                            status_ui.update_status(chat_id, false).await;
-                        }
-                    },
-                )
+        let mut prepared_items = Vec::with_capacity(total_parts);
+        for (idx, part_path) in parts.iter().enumerate() {
+            let part_base = part_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "media.bin".to_owned());
+            let final_name = apply_prefix(
+                &apply_name_substitute(&part_base, &effective_settings.name_substitute),
+                &effective_settings.leech_filename_prefix,
+            );
+            let part_size = tokio::fs::metadata(part_path)
                 .await
-                {
-                    Ok((n, msg_id, copy_results)) => {
-                        if first_dump_msg_id.is_none() {
-                            first_dump_msg_id = msg_id;
-                        }
-                        uploaded_bytes = uploaded_bytes.saturating_add(n);
-                        for item in chunk {
-                            let _ = tokio::fs::remove_file(&item.path).await;
-                        }
-                        if has_dump_target && let Some(Err(err)) = copy_results.first() {
-                            let clean = redact_error(err, &self.secrets);
-                            if is_dm_unreachable_error(&clean) {
-                                dm_unreachable = true;
-                                if let Some(uid) = session.owner_user_id {
-                                    self.settings_store.mark_dm_unstarted(uid).await;
-                                }
-                            }
-                            warn!(error = %clean, "failed to copy ytdl album to user DM");
-                            dm_copy_err = Some(clean);
-                        }
-                    }
-                    Err(err) => {
-                        let clean = redact_error(&err, &self.secrets);
-                        if !has_dump_target && is_dm_unreachable_error(&clean) {
-                            dm_unreachable = true;
-                            if let Some(uid) = session.owner_user_id {
-                                self.settings_store.mark_dm_unstarted(uid).await;
-                            }
-                        }
-                        upload_err = Some(clean);
-                        break;
-                    }
-                }
-            }
-        } else {
-            for (idx, part_path) in parts.iter().enumerate() {
-                if total_parts > 1 {
-                    self.status_ui
-                        .tasks
-                        .set_parts(task_id, idx + 1, total_parts)
-                        .await;
-                    self.status_ui.update_status(chat_id, true).await;
-                }
-                let part_base = part_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "media.bin".to_owned());
-                let final_name = apply_prefix(
-                    &apply_name_substitute(&part_base, &effective_settings.name_substitute),
-                    &effective_settings.leech_filename_prefix,
-                );
-                let part_size = tokio::fs::metadata(part_path)
-                    .await
-                    .map(|m| m.len())
-                    .unwrap_or(downloaded.file_size);
-                let size_str = format_bytes(part_size);
-                let part_label = if total_parts > 1 {
-                    format!("{display_title} ({}/{total_parts})", idx + 1)
-                } else {
-                    display_title.clone()
-                };
-                let caption = if !effective_settings.leech_caption.trim().is_empty() {
-                    render_leech_caption(
-                        &effective_settings.leech_caption,
-                        &final_name,
-                        &size_str,
-                        idx + 1,
-                        total_parts,
-                    )
-                } else {
-                    tpl.render(
-                        "ytdl.upload_caption",
-                        &[
-                            ("title", &part_label),
-                            ("size", &size_str),
-                            ("format", &qual),
-                        ],
-                    )
-                };
-                let up_tasks = Arc::clone(&self.status_ui.tasks);
-                let up_status_ui = Arc::clone(&self.status_ui);
-                let up_cancelled = Arc::clone(&cancelled);
-                let opts = UploadOptions {
-                    as_document: effective_settings.as_document || was_split,
-                    file_name: Some(final_name),
-                    max_file_bytes: Some(active_max_file_bytes),
-                    thumbnail_path: effective_settings.thumbnail_path.clone(),
-                };
-                match upload_file_hybrid_with_id(
-                    &hybrid_upload_ctx,
-                    primary_peer,
-                    copy_peers,
-                    part_path,
-                    &caption,
-                    opts,
-                    up_cancelled,
-                    Arc::clone(&self.secrets),
-                    move |p| {
-                        let tasks = Arc::clone(&up_tasks);
-                        let status_ui = Arc::clone(&up_status_ui);
-                        async move {
-                            tasks
-                                .update_progress(
-                                    task_id,
-                                    p.uploaded,
-                                    Some(p.total),
-                                    p.speed_bps,
-                                    p.eta_secs,
-                                )
-                                .await;
-                            status_ui.update_status(chat_id, false).await;
-                        }
-                    },
+                .map(|m| m.len())
+                .unwrap_or(downloaded.file_size);
+            let size_str = format_bytes(part_size);
+            let part_label = if total_parts > 1 {
+                format!("{display_title} ({}/{total_parts})", idx + 1)
+            } else {
+                display_title.clone()
+            };
+            let caption = if !effective_settings.leech_caption.trim().is_empty() {
+                render_leech_caption(
+                    &effective_settings.leech_caption,
+                    &final_name,
+                    &size_str,
+                    idx + 1,
+                    total_parts,
                 )
-                .await
-                {
-                    Ok((n, msg_id, copy_results)) => {
-                        if first_dump_msg_id.is_none() {
-                            first_dump_msg_id = msg_id;
-                        }
-                        uploaded_bytes = uploaded_bytes.saturating_add(n);
-                        let _ = tokio::fs::remove_file(part_path).await;
-                        if has_dump_target && let Some(Err(err)) = copy_results.first() {
-                            let clean = redact_error(err, &self.secrets);
-                            if is_dm_unreachable_error(&clean) {
-                                dm_unreachable = true;
-                                if let Some(uid) = session.owner_user_id {
-                                    self.settings_store.mark_dm_unstarted(uid).await;
-                                }
-                            }
-                            warn!(error = %clean, "failed to copy ytdl file to user DM");
-                            dm_copy_err = Some(clean);
-                        }
-                    }
-                    Err(err) => {
-                        let clean = redact_error(&err, &self.secrets);
-                        if !has_dump_target && is_dm_unreachable_error(&clean) {
-                            dm_unreachable = true;
-                            if let Some(uid) = session.owner_user_id {
-                                self.settings_store.mark_dm_unstarted(uid).await;
-                            }
-                        }
-                        upload_err = Some(clean);
-                        break;
-                    }
-                }
-            }
+            } else {
+                tpl.render(
+                    "ytdl.upload_caption",
+                    &[
+                        ("title", &part_label),
+                        ("size", &size_str),
+                        ("format", &qual),
+                    ],
+                )
+            };
+            prepared_items.push(PreparedUploadItem {
+                path: part_path.clone(),
+                was_split,
+                caption,
+                file_name: final_name,
+                size_bytes: part_size,
+            });
         }
+
+        let UploadRunOutcome {
+            uploaded_bytes,
+            first_dump_msg_id,
+            upload_err,
+            dm_unreachable,
+            dm_copy_err,
+        } = execute_hybrid_upload(
+            client,
+            self.user_session.as_deref(),
+            dump,
+            primary_peer,
+            copy_peers,
+            has_dump_target,
+            session.owner_user_id,
+            &effective_settings,
+            &prepared_items,
+            &self.status_ui,
+            &self.settings_store,
+            task_id,
+            chat_id,
+            Arc::clone(&cancelled),
+            Arc::clone(&self.secrets),
+            has_user_session,
+        )
+        .await;
 
         let preserve_for_restart = upload_err.is_some() && self.status_ui.tasks.is_shutting_down();
         if !preserve_for_restart {

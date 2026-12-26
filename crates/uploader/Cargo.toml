@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 grammers-client.workspace = true
+grammers-mtsender.workspace = true
 grammers-session.workspace = true
 mltb-core.workspace = true
 mltb-security.workspace = true

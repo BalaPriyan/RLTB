@@ -348,7 +348,23 @@ impl RssManager {
                     .await;
                 let _ = query.answer().send().await;
                 let prompt = mltb_core::ui().get("rss.subscribe_prompt");
-                let _ = query.answer().reply(html_message(prompt)).await;
+                let mut bm = ButtonMaker::new();
+                bm.data_button(
+                    mltb_core::ui().get("buttons.cancel"),
+                    format!("rsf:cx:{clicker}"),
+                    ButtonPosition::Body,
+                );
+                let _ = query
+                    .answer()
+                    .reply(html_message(prompt).reply_markup(bm.build_menu(1, 1, 1)))
+                    .await;
+            }
+            "cx" => {
+                self.settings.clear_prompt(chat_id, clicker).await;
+                let _ = query.answer().send().await;
+                if let Ok(msg) = query.load_message().await {
+                    let _ = msg.delete().await;
+                }
             }
             "lst" => {
                 let _ = query.answer().send().await;

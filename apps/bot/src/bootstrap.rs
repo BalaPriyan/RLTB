@@ -83,6 +83,8 @@ fn build_non_secret_config_doc(config: &Config) -> mltb_database::bson::Document
         "QUEUE_ALL": i64::try_from(config.queue_all).unwrap_or(0),
         "QUEUE_DOWNLOAD": i64::try_from(config.queue_download).unwrap_or(0),
         "QUEUE_UPLOAD": i64::try_from(config.queue_upload).unwrap_or(0),
+        "BOT_MAX_TASKS": i64::try_from(config.bot_max_tasks).unwrap_or(0),
+        "USER_MAX_TASKS": i64::try_from(config.user_max_tasks).unwrap_or(0),
         "DATABASE_NAME": &config.database_name,
         "INCOMPLETE_TASK_NOTIFIER": config.incomplete_task_notifier,
         "RSS_DELAY": i64::try_from(config.rss_delay).unwrap_or(600),
@@ -148,6 +150,16 @@ fn apply_db_config_overrides(config: &mut Config, doc: &mltb_database::bson::Doc
         && let Ok(n) = usize::try_from(v)
     {
         config.queue_upload = n;
+    }
+    if let Ok(v) = doc.get_i64("BOT_MAX_TASKS")
+        && let Ok(n) = usize::try_from(v)
+    {
+        config.bot_max_tasks = n;
+    }
+    if let Ok(v) = doc.get_i64("USER_MAX_TASKS")
+        && let Ok(n) = usize::try_from(v)
+    {
+        config.user_max_tasks = n;
     }
     if let Ok(v) = doc.get_bool("INCOMPLETE_TASK_NOTIFIER") {
         config.incomplete_task_notifier = v;
@@ -343,6 +355,8 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         queue_all: config.queue_all,
         queue_download: config.queue_download,
         queue_upload: config.queue_upload,
+        bot_max_tasks: config.bot_max_tasks,
+        user_max_tasks: config.user_max_tasks,
         incomplete_task_notifier: config.incomplete_task_notifier,
         rss_delay: config.rss_delay,
         rss_chat: config.rss_chat,
@@ -355,6 +369,16 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
     ));
     settings_store.set_bot_username(bot_username).await;
     settings_store.set_has_user_session(user_premium_ready);
+    let bot_upload_conns = mltb_uploader::parallel_mtproto::upload_connections_from_env();
+    let bot_upload_pool = mltb_uploader::parallel_mtproto::export_upload_session_data(&*session)
+        .map(
+            |session_data| mltb_uploader::parallel_mtproto::UploadPoolConfig {
+                api_id: config.telegram_api,
+                session_data,
+                connections: bot_upload_conns,
+            },
+        );
+    settings_store.set_bot_upload_pool(bot_upload_pool).await;
     settings_store.set_session(session).await;
     settings_store.load_users_from_db().await;
     let rss = Arc::new(RssManager::new(

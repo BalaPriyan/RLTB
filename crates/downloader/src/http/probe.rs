@@ -3,7 +3,7 @@
 use mltb_core::BotError;
 use reqwest::Client;
 use reqwest::header::{
-    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
+    ACCEPT, ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, ETAG, LAST_MODIFIED, RANGE, USER_AGENT,
 };
 
@@ -22,13 +22,20 @@ pub struct ProbeResult {
     pub suggested_name: String,
 }
 
-/// Apply common `User-Agent`, `Accept-Encoding: identity` (so byte ranges are never gzip-corrupted),
-/// and custom headers to a `reqwest::RequestBuilder`.
+/// Apply common `User-Agent`, `Accept: */*`, `Accept-Encoding: identity`
+/// (so byte ranges are never gzip-corrupted), and custom headers to a `reqwest::RequestBuilder`.
 pub(crate) fn apply_headers(
     mut req: reqwest::RequestBuilder,
     cfg: &HttpDownloadConfig,
 ) -> reqwest::RequestBuilder {
     req = req.header(ACCEPT_ENCODING, "identity");
+    if !cfg
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+    {
+        req = req.header(ACCEPT, "*/*");
+    }
     if !cfg.user_agent.is_empty() {
         req = req.header(USER_AGENT, &cfg.user_agent);
     }

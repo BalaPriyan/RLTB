@@ -3,17 +3,19 @@
 //! Serves `GET /` with an HTML page confirming the bot is running, plus `GET /health`
 //! JSON for container/cloud health probes. Zero extra crates (`tokio::net::TcpListener`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mltb_core::escape_html;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: usize = 4096;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 /// Spawn the HTTP health server on `0.0.0.0:<port>` until `shutdown_rx` becomes `true`.
 ///
@@ -38,6 +40,7 @@ pub fn spawn_health_server(
         let bound = listener
             .local_addr()
             .map_or_else(|_| addr.clone(), |a| a.to_string());
+        let conn_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
         info!(addr = %bound, "Web health server listening.");
 
         loop {
@@ -45,8 +48,14 @@ pub fn spawn_health_server(
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _)) => {
+                            let Ok(permit) = Arc::clone(&conn_permits).try_acquire_owned() else {
+                                warn!("web health server connection limit reached; dropping socket");
+                                drop(stream);
+                                continue;
+                            };
                             let user = bot_username.clone();
                             tokio::spawn(async move {
+                                let _permit = permit;
                                 handle_connection(stream, &user).await;
                             });
                         }

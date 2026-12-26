@@ -19,7 +19,7 @@ pub const DEFAULT_MULTIPART_THRESHOLD: u64 = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_RETRIES: usize = 5;
 
 /// Default User-Agent string sent with HTTP probes and downloads.
-pub const DEFAULT_USER_AGENT: &str = "mltb-rust-http/0.16";
+pub const DEFAULT_USER_AGENT: &str = "mltb-rust-http/0.18";
 
 /// Per-download configuration for [`crate::http::HttpDownloader`].
 #[derive(Debug, Clone)]

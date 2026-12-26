@@ -2950,6 +2950,7 @@ name = "mltb-uploader"
 version = "0.4.0"
 dependencies = [
  "grammers-client",
+ "grammers-mtsender",
  "grammers-session",
  "mltb-core",
  "mltb-security",

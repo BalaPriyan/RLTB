@@ -13,6 +13,7 @@ mod shutdown;
 mod speedtest;
 mod status_ui;
 mod transfer_opts;
+mod upload_runner;
 mod user_client;
 mod web;
 mod ytdl;

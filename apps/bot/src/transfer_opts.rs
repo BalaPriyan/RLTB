@@ -373,21 +373,20 @@ pub fn check_upload_capability(
     }
     if !user_upload_ready {
         return Err(format!(
-            "Split size {} exceeds the bot upload limit ({} / {MAX_BOT_UPLOAD_BYTES} bytes). Connect a Telegram Premium USER_SESSION_STRING for 4000 MiB uploads, set LEECH_SPLIT_SIZE to {}, or pass -sp 2000MB.",
+            "Split size {} exceeds the bot limit ({}). Use -sp 2000MB (or ask the bot owner to configure a Telegram Premium USER_SESSION_STRING for 4000 MiB uploads).",
             format_bytes(effective_split),
-            format_bytes(MAX_BOT_UPLOAD_BYTES),
             format_bytes(MAX_BOT_UPLOAD_BYTES),
         ));
     }
     if !dump_chat_configured {
         return Err(format!(
-            "Files larger than {} require LEECH_DUMP_CHAT to be configured for hybrid user-session upload (or pass -sp 2000MB to split for bot upload).",
+            "Single parts above {} require LEECH_DUMP_CHAT to be configured by the bot owner — pass -sp 2000MB to split for direct bot upload.",
             format_bytes(MAX_BOT_UPLOAD_BYTES),
         ));
     }
     if !dump_ready {
         return Err(format!(
-            "LEECH_DUMP_CHAT must be accessible by both the bot and USER_SESSION_STRING account for {}+ hybrid uploads (send a message in LEECH_DUMP_CHAT so the bot caches it, and make sure the Premium user is a member).",
+            "Cannot upload parts above {}: the shared dump chat is not ready yet (bot/user account must both be members of LEECH_DUMP_CHAT), or pass -sp 2000MB.",
             format_bytes(MAX_BOT_UPLOAD_BYTES),
         ));
     }
