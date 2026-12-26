@@ -14,5 +14,6 @@ grammers-client.workspace = true
 grammers-session.workspace = true
 mltb-core.workspace = true
 mltb-security.workspace = true
+mltb-telegram.workspace = true
 tokio.workspace = true
 tracing.workspace = true

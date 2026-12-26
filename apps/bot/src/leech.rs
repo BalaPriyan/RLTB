@@ -34,8 +34,8 @@ use mltb_scheduler::{TaskRecord, TaskStatus};
 use mltb_security::redact_error;
 use mltb_telegram::html_message;
 use mltb_uploader::telegram::{
-    AlbumItem, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error,
-    upload_file_to_targets_with_id, upload_media_group_to_targets_with_id,
+    AlbumItem, HybridUploadContext, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error,
+    upload_file_hybrid_with_id, upload_media_group_hybrid_with_id,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
@@ -50,11 +50,59 @@ use crate::transfer_opts::{
     ensure_dm_started, is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption,
     resolve_upload_targets, split_file_if_needed_with_progress,
 };
+use crate::user_client::UserSessionHandle;
 
 const DOWNLOAD_ROOT: &str = "downloads";
 const MAX_BULK_LINKS: usize = 100;
 const TG_DL_CHUNK_BYTES: i32 = 512 * 1024;
 const TG_DL_MAX_TRANSIENT_RETRIES: usize = 8;
+
+/// Truncate long error strings cleanly on a UTF-8 boundary so HTML replies never exceed
+/// Telegram's 4096-character `MESSAGE_TOO_LONG` limit after escaping.
+#[must_use]
+pub(crate) fn truncate_error_for_telegram(msg: &str, max_bytes: usize) -> &str {
+    if msg.len() <= max_bytes {
+        return msg;
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !msg.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    &msg[..idx]
+}
+
+/// Reply with a pre-built `InputMessage`, retrying on `FLOOD_WAIT` and transient MTProto
+/// socket drops while logging permanently failed deliveries instead of dropping errors.
+pub(crate) async fn reply_html_with_retry(
+    msg: &GrMessage,
+    input: grammers_client::message::InputMessage,
+    secrets: &[String],
+    context: &str,
+) {
+    for attempt in 0..5 {
+        match msg.reply(input.clone()).await {
+            Ok(_) => return,
+            Err(err) => {
+                let s = redact_error(&err, secrets);
+                let delay = if let Some(wait_secs) = mltb_telegram::parse_flood_wait_secs(&s)
+                    && wait_secs <= 60
+                {
+                    mltb_telegram::flood_wait_delay(wait_secs)
+                } else if is_transient_mtproto_error(&s) {
+                    std::time::Duration::from_secs(2)
+                } else {
+                    warn!(context, error = %s, "failed to send reply");
+                    return;
+                };
+                if attempt == 4 {
+                    warn!(context, error = %s, "exhausted retries sending reply");
+                    return;
+                }
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+}
 
 /// Return `true` for temporary MTProto/socket disconnects that usually recover in seconds.
 pub(crate) fn is_transient_mtproto_error(msg: &str) -> bool {
@@ -63,6 +111,7 @@ pub(crate) fn is_transient_mtproto_error(msg: &str) -> bool {
         || lower.contains("unreachable network")
         || lower.contains("senderpoolrunner was dropped")
         || lower.contains("connection reset")
+        || lower.contains("connection aborted")
         || lower.contains("broken pipe")
         || lower.contains("timed out")
         || lower.contains("unexpected eof")
@@ -348,6 +397,7 @@ pub struct LeechManager {
     queues: QueueLimits,
     disk_tracker: Arc<DiskTracker>,
     db: Option<Arc<MongoDatabase>>,
+    user_session: Option<Arc<UserSessionHandle>>,
     known_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
     task_db_keys: RwLock<HashMap<u64, String>>,
     secrets: Arc<[String]>,
@@ -364,6 +414,7 @@ impl LeechManager {
         queues: QueueLimits,
         disk_tracker: Arc<DiskTracker>,
         db: Option<Arc<MongoDatabase>>,
+        user_session: Option<Arc<UserSessionHandle>>,
         secrets: Arc<[String]>,
     ) -> Self {
         Self {
@@ -378,6 +429,7 @@ impl LeechManager {
             queues,
             disk_tracker,
             db,
+            user_session,
             known_peers: RwLock::new(HashMap::new()),
             task_db_keys: RwLock::new(HashMap::new()),
             secrets,
@@ -695,6 +747,22 @@ impl LeechManager {
             effective.name_substitute = parse_name_substitutions(ns);
         }
 
+        // Resolve dump peers pre-flight so >2000 MiB hybrid availability is verified before downloading.
+        let dump_configured = effective.leech_dump_chat != 0
+            && effective.leech_dump_chat != owner_uid_check.unwrap_or(0);
+        let pre_bot_dump_peer = self
+            .settings_store
+            .resolve_dump_peer(effective.leech_dump_chat, &self.known_peers)
+            .await;
+        let pre_user_dump_peer = match &self.user_session {
+            Some(us) if dump_configured && us.is_premium => {
+                us.resolve_dump_peer(effective.leech_dump_chat).await
+            }
+            _ => None,
+        };
+        let dump_ready =
+            dump_configured && pre_bot_dump_peer.is_some() && pre_user_dump_peer.is_some();
+
         // Initial pre-flight disk check (re-checked with exact file size(s) right before body download).
         let free_now = mltb_telemetry::SystemStats::quick_status().await.disk_free;
         let initial_tg_size = tg_media.as_ref().and_then(|(_, m)| match m {
@@ -705,8 +773,13 @@ impl LeechManager {
             peak_disk_bytes_for_files(&[sz], effective.leech_split_size)
         });
         if let Some(sz) = initial_tg_size
-            && let Err(err) =
-                check_upload_capability(Some(&[sz]), effective.leech_split_size, has_user_session)
+            && let Err(err) = check_upload_capability(
+                Some(&[sz]),
+                effective.leech_split_size,
+                has_user_session,
+                dump_configured,
+                dump_ready,
+            )
         {
             let _ = message.reply(html_message(&escape_html(&err))).await;
             return;
@@ -895,8 +968,14 @@ impl LeechManager {
                                     }
                                     None => None,
                                 };
-                                check_upload_capability(sizes, pre_split, has_user_session)
-                                    .map_err(mltb_core::BotError::Download)?;
+                                check_upload_capability(
+                                    sizes,
+                                    pre_split,
+                                    has_user_session,
+                                    dump_configured,
+                                    dump_ready,
+                                )
+                                .map_err(mltb_core::BotError::Download)?;
                                 if let Some(sz) = total_opt {
                                     let peak = peak_disk_bytes_for_files(&[sz], pre_split);
                                     if let Ok(mut g) = pre_guard.lock() {
@@ -979,6 +1058,8 @@ impl LeechManager {
                                     Some(file_sizes),
                                     pre_split,
                                     has_user_session,
+                                    dump_configured,
+                                    dump_ready,
                                 )
                                 .map_err(mltb_core::BotError::Download)?;
                                 let peak = peak_disk_bytes_for_files(file_sizes, pre_split);
@@ -1045,8 +1126,14 @@ impl LeechManager {
                                 }
                                 None => None,
                             };
-                            check_upload_capability(sizes, pre_split, has_user_session)
-                                .map_err(mltb_core::BotError::Download)?;
+                            check_upload_capability(
+                                sizes,
+                                pre_split,
+                                has_user_session,
+                                dump_configured,
+                                dump_ready,
+                            )
+                            .map_err(mltb_core::BotError::Download)?;
                             if let Some(sz) = total_opt {
                                 let peak = peak_disk_bytes_for_files(&[sz], pre_split);
                                 if let Ok(mut g) = pre_guard.lock() {
@@ -1105,8 +1192,14 @@ impl LeechManager {
                                 }
                                 None => None,
                             };
-                            check_upload_capability(sizes, pre_split, has_user_session)
-                                .map_err(mltb_core::BotError::Download)?;
+                            check_upload_capability(
+                                sizes,
+                                pre_split,
+                                has_user_session,
+                                dump_configured,
+                                dump_ready,
+                            )
+                            .map_err(mltb_core::BotError::Download)?;
                             if let Some(sz) = total_opt {
                                 let peak = peak_disk_bytes_for_files(&[sz], pre_split);
                                 if let Ok(mut g) = pre_guard.lock() {
@@ -1240,6 +1333,28 @@ impl LeechManager {
                             Ok(None) => break,
                             Err(err) => {
                                 let clean = redact_error(&err, &task_secrets);
+                                if let Some(wait_secs) =
+                                    mltb_telegram::parse_flood_wait_secs(&clean)
+                                    && wait_secs <= 120
+                                    && transient_retries < TG_DL_MAX_TRANSIENT_RETRIES
+                                    && !cancelled.load(Ordering::Relaxed)
+                                {
+                                    transient_retries += 1;
+                                    let delay = mltb_telegram::flood_wait_delay(wait_secs);
+                                    warn!(
+                                        task_id,
+                                        attempt = transient_retries,
+                                        chunks_done,
+                                        delay_secs = delay.as_secs(),
+                                        "Telegram FloodWait during download; pausing then resuming"
+                                    );
+                                    tokio::time::sleep(delay).await;
+                                    stream = client
+                                        .iter_download(&media)
+                                        .chunk_size(TG_DL_CHUNK_BYTES)
+                                        .skip_chunks(chunks_done);
+                                    continue;
+                                }
                                 if is_transient_mtproto_error(&clean)
                                     && transient_retries < TG_DL_MAX_TRANSIENT_RETRIES
                                     && !cancelled.load(Ordering::Relaxed)
@@ -1358,10 +1473,39 @@ impl LeechManager {
             }
         }
 
-        let dump_peer = self
-            .settings_store
-            .resolve_dump_peer(effective.leech_dump_chat, &self.known_peers)
-            .await;
+        let dump_peer = match pre_bot_dump_peer {
+            Some(p) => Some(p),
+            None => {
+                self.settings_store
+                    .resolve_dump_peer(effective.leech_dump_chat, &self.known_peers)
+                    .await
+            }
+        };
+        let user_dump_peer = match pre_user_dump_peer {
+            Some(p) => Some(p),
+            None if dump_configured && has_user_session => match &self.user_session {
+                Some(us) => us.resolve_dump_peer(effective.leech_dump_chat).await,
+                None => None,
+            },
+            None => None,
+        };
+        let hybrid_upload_ctx = HybridUploadContext {
+            bot: client.clone(),
+            user: self.user_session.as_ref().map(|u| u.client.clone()),
+            user_dump_peer,
+            bot_dump_peer: dump_peer,
+            user_is_premium: has_user_session,
+            bot_max_bytes: mltb_config::MAX_BOT_UPLOAD_BYTES,
+        };
+        let active_max_file_bytes = if has_user_session
+            && dump_configured
+            && dump_peer.is_some()
+            && user_dump_peer.is_some()
+        {
+            mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES
+        } else {
+            mltb_config::MAX_BOT_UPLOAD_BYTES
+        };
         if effective.leech_dump_chat != 0 && dump_peer.is_none() {
             warn!(
                 dump_chat = effective.leech_dump_chat,
@@ -1452,7 +1596,7 @@ impl LeechManager {
                     file_name: Some(final_name),
                     // Raw byte-split chunks must always upload as documents so Telegram never re-compresses them.
                     as_document: effective.as_document || *was_split,
-                    max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                    max_file_bytes: Some(active_max_file_bytes),
                     thumbnail_path: effective.thumbnail_path.clone(),
                 });
             }
@@ -1467,8 +1611,8 @@ impl LeechManager {
                 }
                 let up_tasks = Arc::clone(&self.status_ui.tasks);
                 let up_ui = Arc::clone(&self.status_ui);
-                match upload_media_group_to_targets_with_id(
-                    &client,
+                match upload_media_group_hybrid_with_id(
+                    &hybrid_upload_ctx,
                     primary_peer,
                     copy_peers,
                     chunk,
@@ -1561,11 +1705,11 @@ impl LeechManager {
                     // Raw byte-split chunks must always upload as documents so Telegram never re-compresses them.
                     as_document: effective.as_document || *was_split,
                     file_name: Some(final_name),
-                    max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                    max_file_bytes: Some(active_max_file_bytes),
                     thumbnail_path: effective.thumbnail_path.clone(),
                 };
-                match upload_file_to_targets_with_id(
-                    &client,
+                match upload_file_hybrid_with_id(
+                    &hybrid_upload_ctx,
                     primary_peer,
                     copy_peers,
                     part_path,
@@ -1699,14 +1843,15 @@ impl LeechManager {
                     Some(m) => html_message(&text).reply_markup(m),
                     None => html_message(&text),
                 };
-                let _ = message.reply(msg).await;
+                reply_html_with_retry(&message, msg, &task_secrets, "leech.summary").await;
             }
             Some(clean) => {
                 let bot_username = self.settings_store.bot_username().await;
+                let truncated = truncate_error_for_telegram(&clean, 1800);
                 let text = if dm_unreachable {
                     ui().get("dm.unreachable_error").to_owned()
                 } else {
-                    ui().render("common.error_prefix", &[("error", &escape_html(&clean))])
+                    ui().render("common.error_prefix", &[("error", &escape_html(truncated))])
                 };
                 let msg = if dm_unreachable {
                     match dm_start_markup(&bot_username, ui().get("buttons.start_bot_dm")) {
@@ -1716,7 +1861,7 @@ impl LeechManager {
                 } else {
                     html_message(&text)
                 };
-                let _ = message.reply(msg).await;
+                reply_html_with_retry(&message, msg, &task_secrets, "leech.upload_error").await;
             }
         }
         self.status_ui.cleanup_if_empty(chat_id).await;
@@ -1753,20 +1898,15 @@ impl LeechManager {
         {
             warn!(link = %link, error = %rm_err, "failed to remove failed leech task from MongoDB");
         }
-        let text = ui().render("common.error_prefix", &[("error", &escape_html(err))]);
-        for attempt in 0..5 {
-            match cmd_msg.reply(html_message(&text)).await {
-                Ok(_) => break,
-                Err(send_err) => {
-                    let s = redact_error(&send_err, &self.secrets);
-                    if !is_transient_mtproto_error(&s) || attempt == 4 {
-                        warn!(task_id, chat_id, error = %s, "failed to send leech error notice");
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
-            }
-        }
+        let safe_err = escape_html(truncate_error_for_telegram(err, 1800));
+        let text = ui().render("common.error_prefix", &[("error", &safe_err)]);
+        reply_html_with_retry(
+            cmd_msg,
+            html_message(&text),
+            &self.secrets,
+            "leech.finish_error",
+        )
+        .await;
         self.status_ui.cleanup_if_empty(chat_id).await;
         self.status_ui.update_status(chat_id, true).await;
     }
@@ -1776,6 +1916,19 @@ impl LeechManager {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncates_error_on_utf8_boundary() {
+        assert_eq!(
+            truncate_error_for_telegram("short error", 50),
+            "short error"
+        );
+        let s = "abc🚀def";
+        // '🚀' spans bytes 3..7, so max_bytes=5 backs up to byte 3.
+        assert_eq!(truncate_error_for_telegram(s, 5), "abc");
+        assert!(is_transient_mtproto_error("Connection reset by peer"));
+        assert!(is_transient_mtproto_error("connection aborted"));
+    }
 
     #[test]
     fn parses_leech_url_custom_name_connections_and_flags() {

@@ -34,6 +34,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
         handle,
         updates,
         pool_task,
+        user_session,
         ctx,
         access_store,
         settings_store,
@@ -120,66 +121,95 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                 let raw = message.text();
                                 let reply_html = match pending {
                                     PendingKind::BotSetting { key } => {
-                                        match settings_store.apply_bot_setting(&key, raw).await {
-                                            Ok(v) => format!(
-                                                "✅ Updated <code>{key}</code> = <code>{}</code>",
-                                                escape_html(&v)
-                                            ),
-                                            Err(e) => format!("❌ {}", escape_html(&e)),
+                                        if !access.can_admin(Some(uid)) {
+                                            mltb_core::ui().get("common.owner_only").to_owned()
+                                        } else {
+                                            match settings_store.apply_bot_setting(&key, raw).await
+                                            {
+                                                Ok(v) => format!(
+                                                    "✅ Updated <code>{key}</code> = <code>{}</code>",
+                                                    escape_html(&v)
+                                                ),
+                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                            }
                                         }
                                     }
                                     PendingKind::BotPrivateFile => {
-                                        match settings_store
-                                            .handle_private_file_input(&client, &message)
-                                            .await
-                                        {
-                                            Ok(msg) => msg,
-                                            Err(e) => format!("❌ {}", escape_html(&e)),
+                                        if !access.can_admin(Some(uid)) {
+                                            mltb_core::ui().get("common.owner_only").to_owned()
+                                        } else {
+                                            match settings_store
+                                                .handle_private_file_input(&client, &message)
+                                                .await
+                                            {
+                                                Ok(msg) => msg,
+                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                            }
                                         }
                                     }
                                     PendingKind::UserSetting { key } => {
-                                        match settings_store.apply_user_setting(uid, &key, raw).await
-                                        {
-                                            Ok(v) => format!(
-                                                "✅ Updated your <code>{key}</code> = <code>{}</code>",
-                                                escape_html(&v)
-                                            ),
-                                            Err(e) => format!("❌ {}", escape_html(&e)),
+                                        if !access.is_authorized(Some(uid), chat_id) {
+                                            mltb_core::ui()
+                                                .get("common.unauthorized_command")
+                                                .to_owned()
+                                        } else {
+                                            match settings_store
+                                                .apply_user_setting(uid, &key, raw)
+                                                .await
+                                            {
+                                                Ok(v) => format!(
+                                                    "✅ Updated your <code>{key}</code> = <code>{}</code>",
+                                                    escape_html(&v)
+                                                ),
+                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                            }
                                         }
                                     }
                                     PendingKind::UserThumbnail {
                                         menu_msg,
                                         prompt_msg,
                                     } => {
-                                        match settings_store
-                                            .handle_user_thumbnail_input(&client, uid, &message)
-                                            .await
-                                        {
-                                            Ok(_) => {
-                                                let _ = message.delete().await;
-                                                if let Some(p) = prompt_msg {
-                                                    let _ = p.delete().await;
+                                        if !access.is_authorized(Some(uid), chat_id) {
+                                            mltb_core::ui()
+                                                .get("common.unauthorized_command")
+                                                .to_owned()
+                                        } else {
+                                            match settings_store
+                                                .handle_user_thumbnail_input(&client, uid, &message)
+                                                .await
+                                            {
+                                                Ok(_) => {
+                                                    let _ = message.delete().await;
+                                                    if let Some(p) = prompt_msg {
+                                                        let _ = p.delete().await;
+                                                    }
+                                                    if let Some(m) = menu_msg {
+                                                        let (text, markup) = settings_store
+                                                            .render_user_settings_menu(uid)
+                                                            .await;
+                                                        let _ = m
+                                                            .edit(
+                                                                html_message(&text)
+                                                                    .reply_markup(markup),
+                                                            )
+                                                            .await;
+                                                    }
+                                                    return;
                                                 }
-                                                if let Some(m) = menu_msg {
-                                                    let (text, markup) = settings_store
-                                                        .render_user_settings_menu(uid)
-                                                        .await;
-                                                    let _ = m
-                                                        .edit(
-                                                            html_message(&text)
-                                                                .reply_markup(markup),
-                                                        )
-                                                        .await;
-                                                }
-                                                return;
+                                                Err(e) => format!("❌ {}", escape_html(&e)),
                                             }
-                                            Err(e) => format!("❌ {}", escape_html(&e)),
                                         }
                                     }
                                     PendingKind::RssSubscribe => {
-                                        match rss.subscribe(uid, chat_id, raw).await {
-                                            Ok(msg) => format!("✅ {msg}"),
-                                            Err(e) => format!("❌ {}", escape_html(&e)),
+                                        if !access.is_authorized(Some(uid), chat_id) {
+                                            mltb_core::ui()
+                                                .get("common.unauthorized_command")
+                                                .to_owned()
+                                        } else {
+                                            match rss.subscribe(uid, chat_id, raw).await {
+                                                Ok(msg) => format!("✅ {msg}"),
+                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                            }
                                         }
                                     }
                                 };
@@ -538,7 +568,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                 Some("fs") => {
                                     status_ui.handle_force_callback(&query, &refs, &access).await;
                                 }
-                                Some("yq") => ytdl.handle_callback(&query, &refs).await,
+                                Some("yq") => ytdl.handle_callback(&query, &refs, &access).await,
                                 Some("st") => {
                                     status_ui
                                         .handle_status_callback(&query, &refs, &access)
@@ -568,7 +598,17 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
             }
             Some(res) = handler_tasks.join_next(), if !handler_tasks.is_empty() => {
                 if let Err(join_err) = res {
-                    error!(error = %join_err, "command handler task failed");
+                    if join_err.is_panic() {
+                        let panic_val = join_err.into_panic();
+                        let panic_msg = panic_val
+                            .downcast_ref::<&str>()
+                            .copied()
+                            .or_else(|| panic_val.downcast_ref::<String>().map(String::as_str))
+                            .unwrap_or("non-string panic payload");
+                        error!(panic = %redact_error(&panic_msg, &secrets), "command handler task panicked");
+                    } else if join_err.is_cancelled() {
+                        warn!("command handler task cancelled unexpectedly");
+                    }
                 }
             }
         }
@@ -635,6 +675,9 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
     }
     handle.quit();
     let _ = pool_task.await;
+    if let Some(us) = user_session {
+        us.shutdown().await;
+    }
 
     drop(access_store);
     drop(settings_store);

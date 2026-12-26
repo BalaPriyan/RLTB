@@ -53,6 +53,19 @@ impl Drop for StatusEntry {
     }
 }
 
+/// Return whether `actor_id` may control (cancel or force-start) a task owned by `task_user_id`.
+///
+/// Owners and sudo users may control any task; otherwise only the exact user who added it may
+/// (`Some(uid)` matching `Some(uid)` with non-zero ID). Unknown senders never match unknown tasks.
+pub(crate) fn can_control_task(
+    task_user_id: Option<i64>,
+    actor_id: Option<i64>,
+    access: &AccessPolicy,
+) -> bool {
+    access.can_admin(actor_id)
+        || matches!((task_user_id, actor_id), (Some(owner), Some(actor)) if owner == actor && actor != 0)
+}
+
 /// Check whether `clicker` in `chat_id` is allowed to manipulate the status entry for `sid`.
 fn can_control_status(
     sid: i64,
@@ -574,7 +587,7 @@ impl StatusUi {
             return;
         };
 
-        if !access.can_admin(user_id) && task.user_id != user_id {
+        if !can_control_task(task.user_id, user_id, access) {
             let _ = message
                 .reply(html_message(tpl.get("cancel.not_for_you")))
                 .await;
@@ -633,7 +646,7 @@ impl StatusUi {
             return;
         };
 
-        if !access.can_admin(user_id) && task.user_id != user_id {
+        if !can_control_task(task.user_id, user_id, access) {
             let _ = message
                 .reply(html_message(tpl.get("cancel.not_for_you")))
                 .await;
@@ -671,7 +684,7 @@ impl StatusUi {
                 .await;
             return;
         };
-        if !access.can_admin(clicker) && task.user_id != clicker {
+        if !can_control_task(task.user_id, clicker, access) {
             let _ = query
                 .answer()
                 .alert(tpl.get("common.not_yours"))
@@ -696,10 +709,16 @@ impl StatusUi {
                 .await;
             return;
         }
-        let user_id = message
+        let Some(user_id) = message
             .sender_id()
             .and_then(|id| id.bot_api_dialog_id())
-            .unwrap_or(0);
+            .filter(|&uid| uid != 0)
+        else {
+            let _ = message
+                .reply(html_message(tpl.get("cancel.not_for_you")))
+                .await;
+            return;
+        };
         let is_admin = access.can_admin(Some(user_id));
         let markup = Self::build_cancel_all_markup(is_admin, user_id);
         if let Ok(reply) = message
@@ -765,6 +784,21 @@ impl StatusUi {
         if prefix == "cn" {
             let op = parts.get(1).copied().unwrap_or("");
             if op == "no" {
+                let allowed = match parts.get(2).copied().filter(|g| !g.is_empty()) {
+                    Some(gid) => match self.tasks.get_by_gid(gid).await {
+                        Some(task) => can_control_task(task.user_id, clicker, access),
+                        None => true,
+                    },
+                    None => is_owner,
+                };
+                if !allowed {
+                    let _ = query
+                        .answer()
+                        .alert(tpl.get("common.not_yours"))
+                        .send()
+                        .await;
+                    return;
+                }
                 let _ = query.answer().send().await;
                 if let Ok(msg) = query.load_message().await {
                     let _ = msg.delete().await;
@@ -780,7 +814,7 @@ impl StatusUi {
                     .await;
                 return;
             };
-            if !is_owner && task.user_id != clicker {
+            if !can_control_task(task.user_id, clicker, access) {
                 let _ = query
                     .answer()
                     .alert(tpl.get("common.not_yours"))
@@ -796,7 +830,11 @@ impl StatusUi {
                     format!("cn:ok:{gid}"),
                     ButtonPosition::Body,
                 );
-                bm.data_button(tpl.get("buttons.no"), "cn:no", ButtonPosition::Body);
+                bm.data_button(
+                    tpl.get("buttons.no"),
+                    format!("cn:no:{gid}"),
+                    ButtonPosition::Body,
+                );
                 if let Ok(msg) = query.load_message().await
                     && let Ok(confirm) = msg
                         .reply(
@@ -907,6 +945,31 @@ impl StatusUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn can_control_task_allows_creator_owner_sudo_only() {
+        let access = AccessPolicy {
+            owner_id: 99,
+            sudo_users: [88].into_iter().collect(),
+            authorized_chats: [-1001, 10, 20].into_iter().collect(),
+            allow_open_mode: false,
+        };
+
+        // Creator can cancel their own task; other authorized users cannot.
+        assert!(can_control_task(Some(10), Some(10), &access));
+        assert!(!can_control_task(Some(10), Some(20), &access));
+        assert!(!can_control_task(Some(10), None, &access));
+
+        // Owner and sudo can cancel anyone's task (including unknown-owner tasks).
+        assert!(can_control_task(Some(10), Some(99), &access));
+        assert!(can_control_task(Some(10), Some(88), &access));
+        assert!(can_control_task(None, Some(99), &access));
+        assert!(can_control_task(None, Some(88), &access));
+
+        // Anonymous senders must never match unknown-owner or zero-id tasks.
+        assert!(!can_control_task(None, None, &access));
+        assert!(!can_control_task(Some(0), Some(0), &access));
+    }
 
     #[test]
     fn can_control_status_enforces_scope() {

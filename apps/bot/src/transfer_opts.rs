@@ -352,14 +352,16 @@ pub fn peak_disk_bytes_for_files(file_sizes: &[u64], split_limit: u64) -> u64 {
 
 /// Verify **before downloading** that the active uploader can deliver every resulting part.
 ///
-/// Right now uploads run through the bot MTProto client (`MAX_BOT_UPLOAD_BYTES = 2000 MiB`).
-/// When `USER_SESSION_STRING` is set, the default split size is `4000 MiB`; if a file would
-/// exceed `2000 MiB` per part without a user-session MTProto uploader wired yet, reject early
-/// instead of wasting time downloading first.
+/// Parts up to `2000 MiB` (`MAX_BOT_UPLOAD_BYTES`) upload via the bot client. Parts above
+/// `2000 MiB` (up to `4000 MiB` = `MAX_USER_PREMIUM_UPLOAD_BYTES`) require a connected Telegram
+/// Premium user session (`USER_SESSION_STRING`) and a shared `LEECH_DUMP_CHAT` resolved on both
+/// accounts so the bot can copy uploaded media to user DMs without re-uploading.
 pub fn check_upload_capability(
     known_file_sizes: Option<&[u64]>,
     effective_split: u64,
-    has_user_session: bool,
+    user_upload_ready: bool,
+    dump_chat_configured: bool,
+    dump_ready: bool,
 ) -> Result<(), String> {
     if effective_split <= MAX_BOT_UPLOAD_BYTES {
         return Ok(());
@@ -369,20 +371,27 @@ pub fn check_upload_capability(
     if all_fit_bot {
         return Ok(());
     }
-    if has_user_session {
-        Err(format!(
-            "USER_SESSION_STRING is configured (default split {}), but user-session MTProto upload transport is not implemented yet; the bot client can only upload parts up to {} ({MAX_BOT_UPLOAD_BYTES} bytes). Set LEECH_SPLIT_SIZE to {} or pass -sp 2000MB to download and split now.",
+    if !user_upload_ready {
+        return Err(format!(
+            "Split size {} exceeds the bot upload limit ({} / {MAX_BOT_UPLOAD_BYTES} bytes). Connect a Telegram Premium USER_SESSION_STRING for 4000 MiB uploads, set LEECH_SPLIT_SIZE to {}, or pass -sp 2000MB.",
             format_bytes(effective_split),
             format_bytes(MAX_BOT_UPLOAD_BYTES),
             format_bytes(MAX_BOT_UPLOAD_BYTES),
-        ))
-    } else {
-        Err(format!(
-            "Split size {} exceeds the bot upload limit ({} / {MAX_BOT_UPLOAD_BYTES} bytes).",
-            format_bytes(effective_split),
-            format_bytes(MAX_BOT_UPLOAD_BYTES),
-        ))
+        ));
     }
+    if !dump_chat_configured {
+        return Err(format!(
+            "Files larger than {} require LEECH_DUMP_CHAT to be configured for hybrid user-session upload (or pass -sp 2000MB to split for bot upload).",
+            format_bytes(MAX_BOT_UPLOAD_BYTES),
+        ));
+    }
+    if !dump_ready {
+        return Err(format!(
+            "LEECH_DUMP_CHAT must be accessible by both the bot and USER_SESSION_STRING account for {}+ hybrid uploads (send a message in LEECH_DUMP_CHAT so the bot caches it, and make sure the Premium user is a member).",
+            format_bytes(MAX_BOT_UPLOAD_BYTES),
+        ));
+    }
+    Ok(())
 }
 
 /// Streaming copy buffer size (1 MiB) so file splitting stays bounded in memory.
@@ -1047,16 +1056,34 @@ mod tests {
         );
 
         // Bot mode (2000 MiB split) always passes upload capability for 6 GB & 200 GB.
-        assert!(check_upload_capability(Some(&[six_gb]), bot_max, false).is_ok());
-        assert!(check_upload_capability(Some(&[two_hundred_gb]), bot_max, false).is_ok());
+        assert!(check_upload_capability(Some(&[six_gb]), bot_max, false, false, false).is_ok());
+        assert!(
+            check_upload_capability(Some(&[two_hundred_gb]), bot_max, false, false, false).is_ok()
+        );
 
-        // USER_SESSION_STRING mode (4000 MiB split): small file passes, >2000 MiB fails early.
-        assert!(check_upload_capability(Some(&[1024]), user_max, true).is_ok());
-        let err = check_upload_capability(Some(&[six_gb]), user_max, true)
+        // Non-premium or missing USER_SESSION_STRING rejects >2000 MiB split early, allows <=2000 MiB files.
+        assert!(check_upload_capability(Some(&[1024]), user_max, false, false, false).is_ok());
+        let err_no_prem = check_upload_capability(Some(&[six_gb]), user_max, false, true, true)
             .err()
             .unwrap_or_default();
-        assert!(err.contains("USER_SESSION_STRING"), "unexpected: {err}");
-        assert!(check_upload_capability(None, user_max, true).is_err());
+        assert!(
+            err_no_prem.contains("USER_SESSION_STRING"),
+            "unexpected: {err_no_prem}"
+        );
+
+        // Premium user session without LEECH_DUMP_CHAT or unresolved dump peer fails fast before download.
+        let err_no_dump = check_upload_capability(Some(&[six_gb]), user_max, true, false, false)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            err_no_dump.contains("LEECH_DUMP_CHAT"),
+            "unexpected: {err_no_dump}"
+        );
+        assert!(check_upload_capability(Some(&[six_gb]), user_max, true, true, false).is_err());
+
+        // Premium user session + resolved LEECH_DUMP_CHAT passes up to 4000 MiB split (incl. unknown size).
+        assert!(check_upload_capability(Some(&[six_gb]), user_max, true, true, true).is_ok());
+        assert!(check_upload_capability(None, user_max, true, true, true).is_ok());
 
         // Atomic DiskTracker prevents overcommit and releases on drop.
         let tracker = Arc::new(DiskTracker::new());

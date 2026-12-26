@@ -2953,6 +2953,7 @@ dependencies = [
  "grammers-session",
  "mltb-core",
  "mltb-security",
+ "mltb-telegram",
  "tokio",
  "tracing",
 ]

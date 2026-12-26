@@ -15,6 +15,7 @@ use grammers_client::message::InputMessage;
 use grammers_session::types::PeerRef;
 use mltb_core::BotError;
 use mltb_security::redact_error;
+use mltb_telegram::{flood_wait_delay, parse_flood_wait_secs};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, ReadBuf};
 
@@ -232,6 +233,253 @@ pub fn is_dm_unreachable_error(err: &str) -> bool {
         || upper.contains("USER_PRIVACY_RESTRICTED")
 }
 
+/// Maximum FloodWait seconds an upload operation will automatically sleep through.
+const MAX_UPLOAD_FLOOD_WAIT_SECS: u64 = 120;
+
+/// Maximum automatic retries for transient MTProto / FloodWait failures per RPC or upload attempt.
+const MAX_UPLOAD_RPC_RETRIES: usize = 3;
+
+/// Return `true` when an MTProto error string represents a recoverable socket/pool drop.
+#[must_use]
+pub fn is_transient_upload_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("os error 10051")
+        || lower.contains("unreachable network")
+        || lower.contains("senderpoolrunner was dropped")
+        || lower.contains("connection reset")
+        || lower.contains("connection aborted")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("timed out")
+}
+
+/// Sleep cooperatively for `dur`, returning `false` immediately if `cancelled` flips.
+async fn sleep_or_cancel(dur: Duration, cancelled: &AtomicBool) -> bool {
+    let deadline = tokio::time::Instant::now() + dur;
+    let mut poll = tokio::time::interval(Duration::from_millis(200));
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return true;
+        }
+        poll.tick().await;
+    }
+}
+
+/// Execute an MTProto call, automatically retrying on `FLOOD_WAIT` and transient socket errors
+/// unless `cancelled` is set or the error is permanent.
+async fn retry_upload_rpc<T, E, F, Fut>(
+    cancelled: &AtomicBool,
+    secrets: &[String],
+    mut op: F,
+) -> Result<T, E>
+where
+    E: std::fmt::Display,
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                if cancelled.load(Ordering::Relaxed) || attempt >= MAX_UPLOAD_RPC_RETRIES {
+                    return Err(err);
+                }
+                let clean = redact_error(&err, secrets);
+                let delay = if let Some(wait_secs) = parse_flood_wait_secs(&clean)
+                    && wait_secs <= MAX_UPLOAD_FLOOD_WAIT_SECS
+                {
+                    flood_wait_delay(wait_secs)
+                } else if is_transient_upload_error(&clean) {
+                    Duration::from_secs(2 * u64::try_from(attempt + 1).unwrap_or(1))
+                } else {
+                    return Err(err);
+                };
+                attempt += 1;
+                tracing::warn!(
+                    attempt,
+                    delay_secs = delay.as_secs(),
+                    error = %clean,
+                    "recoverable MTProto upload/send error; retrying after backoff"
+                );
+                if !sleep_or_cancel(delay, cancelled).await {
+                    return Err(err);
+                }
+            }
+        }
+    }
+}
+
+/// Configuration for hybrid bot + Premium user-session MTProto uploads (`<= 4000 MiB`).
+///
+/// Files fitting within `bot_max_bytes` (`2000 MiB`) always upload via `bot`. Larger files
+/// upload via `user` into `user_dump_peer` (`LEECH_DUMP_CHAT`), and `bot` fetches those messages
+/// by ID to copy server-side media handles (`copy_media`) to the user's DM without re-uploading.
+#[derive(Clone)]
+pub struct HybridUploadContext {
+    pub bot: Client,
+    pub user: Option<Client>,
+    pub user_dump_peer: Option<PeerRef>,
+    pub bot_dump_peer: Option<PeerRef>,
+    pub user_is_premium: bool,
+    pub bot_max_bytes: u64,
+}
+
+/// Return `true` when `file_bytes` exceeds the bot limit and a Premium user session + shared
+/// `LEECH_DUMP_CHAT` peer are ready on both accounts.
+#[must_use]
+pub fn should_use_user_client(
+    file_bytes: u64,
+    bot_max_bytes: u64,
+    user_is_premium: bool,
+    has_user_client: bool,
+    has_user_dump_peer: bool,
+    has_bot_dump_peer: bool,
+) -> bool {
+    file_bytes > bot_max_bytes
+        && user_is_premium
+        && has_user_client
+        && has_user_dump_peer
+        && has_bot_dump_peer
+}
+
+impl HybridUploadContext {
+    fn select_user_route(&self, max_item_bytes: u64) -> Option<(&Client, PeerRef, PeerRef)> {
+        let user = self.user.as_ref()?;
+        let user_dump = self.user_dump_peer?;
+        let bot_dump = self.bot_dump_peer?;
+        if should_use_user_client(
+            max_item_bytes,
+            self.bot_max_bytes,
+            self.user_is_premium,
+            true,
+            true,
+            true,
+        ) {
+            Some((user, user_dump, bot_dump))
+        } else {
+            None
+        }
+    }
+}
+
+async fn fetch_reusable_media_by_ids(
+    bot: &Client,
+    bot_dump_peer: PeerRef,
+    msg_ids: &[i32],
+    secrets: &[String],
+) -> Result<Vec<Option<grammers_client::media::Media>>, BotError> {
+    let mut last_err: Option<BotError> = None;
+    for attempt in 0u64..3 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(350 * attempt)).await;
+        }
+        match bot.get_messages_by_id(bot_dump_peer, msg_ids).await {
+            Ok(msgs) => {
+                let medias: Vec<Option<grammers_client::media::Media>> = msgs
+                    .into_iter()
+                    .map(|opt| opt.and_then(|m| m.media()))
+                    .collect();
+                if medias.iter().any(Option::is_some) || attempt == 2 {
+                    return Ok(medias);
+                }
+            }
+            Err(e) => {
+                last_err = Some(BotError::Upload(format!(
+                    "failed to fetch user-uploaded media from dump chat: {}",
+                    redact_error(&e, secrets)
+                )));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        BotError::Upload("bot could not read user-uploaded message from dump chat".into())
+    }))
+}
+
+async fn build_single_input_message(
+    client: &Client,
+    uploaded: grammers_client::media::Uploaded,
+    path: &Path,
+    caption: &str,
+    as_document: bool,
+    thumbnail_path: Option<&Path>,
+    secrets: &[String],
+) -> InputMessage {
+    let upload_kind = choose_upload_kind(path, as_document);
+    let thumb = if matches!(upload_kind, UploadKind::Video | UploadKind::File) {
+        upload_thumbnail_best_effort(client, thumbnail_path, secrets).await
+    } else {
+        None
+    };
+    let msg = InputMessage::new().text(caption).link_preview(false);
+    match upload_kind {
+        UploadKind::Photo => msg.photo(uploaded),
+        UploadKind::Video => {
+            let (duration, w, h) = probe_video_meta(path).await;
+            let mut m = msg
+                .mime_type(video_mime_type(path))
+                .document(uploaded)
+                .attribute(Attribute::Video {
+                    round_message: false,
+                    supports_streaming: true,
+                    duration,
+                    w,
+                    h,
+                });
+            if let Some(t) = thumb {
+                m = m.thumbnail(t);
+            }
+            m
+        }
+        UploadKind::File => {
+            let mut m = msg.file(uploaded);
+            if let Some(t) = thumb {
+                m = m.thumbnail(t);
+            }
+            m
+        }
+    }
+}
+
+async fn copy_single_media_to_peers(
+    bot: &Client,
+    media: Option<&grammers_client::media::Media>,
+    copy_peers: &[PeerRef],
+    caption: &str,
+    cancelled: &AtomicBool,
+    secrets: &[String],
+) -> Vec<Result<(), BotError>> {
+    let mut copy_results = Vec::with_capacity(copy_peers.len());
+    for &target in copy_peers {
+        let Some(m) = media else {
+            copy_results.push(Err(BotError::Upload(
+                "sent message contained no reusable media handle".into(),
+            )));
+            continue;
+        };
+        let res = retry_upload_rpc(cancelled, secrets, || {
+            let copy_msg = InputMessage::new()
+                .text(caption)
+                .link_preview(false)
+                .copy_media(m);
+            bot.send_message(target, copy_msg)
+        })
+        .await;
+        match res {
+            Ok(_) => copy_results.push(Ok(())),
+            Err(e) => copy_results.push(Err(BotError::Upload(format!(
+                "failed to copy media to target chat: {}",
+                redact_error(&e, secrets)
+            )))),
+        }
+    }
+    copy_results
+}
+
 /// Optional per-upload overrides.
 #[derive(Debug, Clone, Default)]
 pub struct UploadOptions {
@@ -312,10 +560,138 @@ where
     Ok((bytes, results))
 }
 
+/// Same as [`upload_file_to_targets_with_id`], automatically routing files above `bot_max_bytes`
+/// through `hybrid.user` into `LEECH_DUMP_CHAT` and having `hybrid.bot` copy them to `copy_peers`.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_file_hybrid_with_id<F, Fut>(
+    hybrid: &HybridUploadContext,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    path: &Path,
+    caption: &str,
+    options: UploadOptions,
+    cancelled: Arc<AtomicBool>,
+    secrets: Arc<[String]>,
+    on_progress: F,
+) -> Result<(u64, Option<i32>, Vec<Result<(), BotError>>), BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| BotError::Upload(format!("cannot stat file: {e}")))?;
+    let total_u64 = meta.len();
+    let Some((user_client, user_dump_peer, bot_dump_peer)) = hybrid.select_user_route(total_u64)
+    else {
+        return upload_file_to_targets_with_id(
+            &hybrid.bot,
+            primary_peer,
+            copy_peers,
+            path,
+            caption,
+            options,
+            cancelled,
+            secrets,
+            on_progress,
+        )
+        .await;
+    };
+
+    // Pass only primary user dump target to upload helper; bot handles copies to user DM below.
+    let as_doc = options.as_document;
+    let thumb_path = options.thumbnail_path.clone();
+    let cancel_copy = Arc::clone(&cancelled);
+    let (uploaded_bytes, dump_msg_id, _) = upload_file_internal(
+        user_client,
+        user_dump_peer,
+        &[],
+        path,
+        caption,
+        UploadOptions {
+            as_document: as_doc,
+            file_name: options.file_name,
+            max_file_bytes: options.max_file_bytes,
+            thumbnail_path: thumb_path,
+        },
+        cancelled,
+        Arc::clone(&secrets),
+        on_progress,
+    )
+    .await?;
+
+    let copy_results = if copy_peers.is_empty() {
+        Vec::new()
+    } else if let Some(mid) = dump_msg_id {
+        match fetch_reusable_media_by_ids(&hybrid.bot, bot_dump_peer, &[mid], &secrets).await {
+            Ok(medias) => {
+                let first = medias.first().and_then(|m| m.as_ref());
+                copy_single_media_to_peers(
+                    &hybrid.bot,
+                    first,
+                    copy_peers,
+                    caption,
+                    &cancel_copy,
+                    &secrets,
+                )
+                .await
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                copy_peers
+                    .iter()
+                    .map(|_| Err(BotError::Upload(msg.clone())))
+                    .collect()
+            }
+        }
+    } else {
+        copy_peers
+            .iter()
+            .map(|_| {
+                Err(BotError::Upload(
+                    "user dump upload returned no message id".into(),
+                ))
+            })
+            .collect()
+    };
+
+    Ok((uploaded_bytes, dump_msg_id, copy_results))
+}
+
 /// Same as [`upload_file_to_targets`], also returning the primary sent Telegram message ID
 /// so callers can build a direct `View in Dump` link.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_file_to_targets_with_id<F, Fut>(
+    client: &Client,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    path: &Path,
+    caption: &str,
+    options: UploadOptions,
+    cancelled: Arc<AtomicBool>,
+    secrets: Arc<[String]>,
+    on_progress: F,
+) -> Result<(u64, Option<i32>, Vec<Result<(), BotError>>), BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    upload_file_internal(
+        client,
+        primary_peer,
+        copy_peers,
+        path,
+        caption,
+        options,
+        cancelled,
+        secrets,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_file_internal<F, Fut>(
     client: &Client,
     primary_peer: PeerRef,
     copy_peers: &[PeerRef],
@@ -356,11 +732,7 @@ where
                 .unwrap_or_else(|| "media.bin".to_owned())
         });
 
-    let file = File::open(path)
-        .await
-        .map_err(|e| BotError::Upload(format!("cannot open file: {e}")))?;
     let counter = Arc::new(AtomicU64::new(0));
-    let mut reader = ProgressReader::new(file, Arc::clone(&counter));
     let start = Instant::now();
 
     let ticker_counter = Arc::clone(&counter);
@@ -397,17 +769,54 @@ where
         }
     });
 
-    let upload_result = tokio::select! {
-        res = client.upload_stream(&mut reader, total_usize, file_name) => {
-            res.map_err(|e| {
-                BotError::Upload(format!(
-                    "MTProto upload failed: {}",
-                    redact_error(&e, &secrets)
-                ))
-            })
-        }
-        () = wait_cancelled(Arc::clone(&cancelled)) => {
-            Err(BotError::Upload("Stopped by User!".into()))
+    let mut upload_attempt = 0usize;
+    let upload_result = loop {
+        counter.store(0, Ordering::Relaxed);
+        let file = match File::open(path).await {
+            Ok(f) => f,
+            Err(e) => break Err(BotError::Upload(format!("cannot open file: {e}"))),
+        };
+        let mut reader = ProgressReader::new(file, Arc::clone(&counter));
+        let attempt_res = tokio::select! {
+            res = client.upload_stream(&mut reader, total_usize, file_name.clone()) => {
+                res.map_err(|e| {
+                    BotError::Upload(format!(
+                        "MTProto upload failed: {}",
+                        redact_error(&e, &secrets)
+                    ))
+                })
+            }
+            () = wait_cancelled(Arc::clone(&cancelled)) => {
+                Err(BotError::Upload("Stopped by User!".into()))
+            }
+        };
+        match attempt_res {
+            Ok(u) => break Ok(u),
+            Err(err) => {
+                if cancelled.load(Ordering::Relaxed) || upload_attempt >= MAX_UPLOAD_RPC_RETRIES {
+                    break Err(err);
+                }
+                let err_s = err.to_string();
+                let delay = if let Some(wait_secs) = parse_flood_wait_secs(&err_s)
+                    && wait_secs <= MAX_UPLOAD_FLOOD_WAIT_SECS
+                {
+                    flood_wait_delay(wait_secs)
+                } else if is_transient_upload_error(&err_s) {
+                    Duration::from_secs(2 * u64::try_from(upload_attempt + 1).unwrap_or(1))
+                } else {
+                    break Err(err);
+                };
+                upload_attempt += 1;
+                tracing::warn!(
+                    attempt = upload_attempt,
+                    delay_secs = delay.as_secs(),
+                    error = %err_s,
+                    "recoverable upload_stream failure; retrying"
+                );
+                if !sleep_or_cancel(delay, &cancelled).await {
+                    break Err(BotError::Upload("Stopped by User!".into()));
+                }
+            }
         }
     };
 
@@ -419,42 +828,22 @@ where
         return Err(BotError::Upload("Stopped by User!".into()));
     }
 
-    let upload_kind = choose_upload_kind(path, options.as_document);
-    let thumb = if matches!(upload_kind, UploadKind::Video | UploadKind::File) {
-        upload_thumbnail_best_effort(client, options.thumbnail_path.as_deref(), &secrets).await
-    } else {
-        None
-    };
-    let mut msg = InputMessage::new().text(caption).link_preview(false);
-    msg = match upload_kind {
-        UploadKind::Photo => msg.photo(uploaded),
-        UploadKind::Video => {
-            let (duration, w, h) = probe_video_meta(path).await;
-            let mut m = msg
-                .mime_type(video_mime_type(path))
-                .document(uploaded)
-                .attribute(Attribute::Video {
-                    round_message: false,
-                    supports_streaming: true,
-                    duration,
-                    w,
-                    h,
-                });
-            if let Some(t) = thumb {
-                m = m.thumbnail(t);
-            }
-            m
-        }
-        UploadKind::File => {
-            let mut m = msg.file(uploaded);
-            if let Some(t) = thumb {
-                m = m.thumbnail(t);
-            }
-            m
-        }
-    };
+    let msg = build_single_input_message(
+        client,
+        uploaded,
+        path,
+        caption,
+        options.as_document,
+        options.thumbnail_path.as_deref(),
+        &secrets,
+    )
+    .await;
 
-    let sent_msg = client.send_message(primary_peer, msg).await.map_err(|e| {
+    let sent_msg = retry_upload_rpc(&cancelled, &secrets, || {
+        client.send_message(primary_peer, msg.clone())
+    })
+    .await
+    .map_err(|e| {
         BotError::Upload(format!(
             "failed to send uploaded file: {}",
             redact_error(&e, &secrets)
@@ -462,29 +851,20 @@ where
     })?;
     let primary_msg_id = Some(sent_msg.id());
 
-    let mut copy_results = Vec::with_capacity(copy_peers.len());
-    if !copy_peers.is_empty() {
+    let copy_results = if copy_peers.is_empty() {
+        Vec::new()
+    } else {
         let media = sent_msg.media();
-        for &target in copy_peers {
-            let Some(ref m) = media else {
-                copy_results.push(Err(BotError::Upload(
-                    "sent message contained no reusable media handle".into(),
-                )));
-                continue;
-            };
-            let copy_msg = InputMessage::new()
-                .text(caption)
-                .link_preview(false)
-                .copy_media(m);
-            match client.send_message(target, copy_msg).await {
-                Ok(_) => copy_results.push(Ok(())),
-                Err(e) => copy_results.push(Err(BotError::Upload(format!(
-                    "failed to copy media to target chat: {}",
-                    redact_error(&e, &secrets)
-                )))),
-            }
-        }
-    }
+        copy_single_media_to_peers(
+            client,
+            media.as_ref(),
+            copy_peers,
+            caption,
+            &cancelled,
+            &secrets,
+        )
+        .await
+    };
 
     Ok((total_u64, primary_msg_id, copy_results))
 }
@@ -533,6 +913,133 @@ where
     Ok((bytes, results))
 }
 
+/// Same as [`upload_media_group_to_targets_with_id`], automatically routing album batches that
+/// contain any item larger than `bot_max_bytes` via `hybrid.user` into `LEECH_DUMP_CHAT` and
+/// copying the resulting server-side album handles via `hybrid.bot` to `copy_peers`.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_media_group_hybrid_with_id<F, Fut>(
+    hybrid: &HybridUploadContext,
+    primary_peer: PeerRef,
+    copy_peers: &[PeerRef],
+    items: &[AlbumItem],
+    cancelled: Arc<AtomicBool>,
+    secrets: Arc<[String]>,
+    on_progress: F,
+) -> Result<(u64, Option<i32>, Vec<Result<(), BotError>>), BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let mut max_item = 0u64;
+    for item in items {
+        let meta = tokio::fs::metadata(&item.path)
+            .await
+            .map_err(|e| BotError::Upload(format!("cannot stat file: {e}")))?;
+        max_item = max_item.max(meta.len());
+    }
+    let Some((user_client, user_dump_peer, bot_dump_peer)) = hybrid.select_user_route(max_item)
+    else {
+        return upload_media_group_to_targets_with_id(
+            &hybrid.bot,
+            primary_peer,
+            copy_peers,
+            items,
+            cancelled,
+            secrets,
+            on_progress,
+        )
+        .await;
+    };
+
+    let cancel_copy = Arc::clone(&cancelled);
+    let (total_all, sent_ids) = upload_media_group_send_only(
+        user_client,
+        user_dump_peer,
+        items,
+        cancelled,
+        &secrets,
+        on_progress,
+    )
+    .await?;
+    let primary_msg_id = sent_ids.first().copied();
+    let copy_results = if copy_peers.is_empty() {
+        Vec::new()
+    } else if sent_ids.is_empty() {
+        copy_peers
+            .iter()
+            .map(|_| {
+                Err(BotError::Upload(
+                    "user dump album returned no message ids".into(),
+                ))
+            })
+            .collect()
+    } else {
+        match fetch_reusable_media_by_ids(&hybrid.bot, bot_dump_peer, &sent_ids, &secrets).await {
+            Ok(medias) => {
+                let reusable: Vec<(String, grammers_client::media::Media)> = medias
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(idx, opt_m)| {
+                        let m = opt_m?;
+                        let cap = items
+                            .get(idx)
+                            .map(|it| it.caption.clone())
+                            .unwrap_or_default();
+                        Some((cap, m))
+                    })
+                    .collect();
+                copy_album_to_peers(&hybrid.bot, &reusable, copy_peers, &cancel_copy, &secrets)
+                    .await
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                copy_peers
+                    .iter()
+                    .map(|_| Err(BotError::Upload(msg.clone())))
+                    .collect()
+            }
+        }
+    };
+
+    Ok((total_all, primary_msg_id, copy_results))
+}
+
+async fn copy_album_to_peers(
+    bot: &Client,
+    reusable: &[(String, grammers_client::media::Media)],
+    copy_peers: &[PeerRef],
+    cancelled: &AtomicBool,
+    secrets: &[String],
+) -> Vec<Result<(), BotError>> {
+    use grammers_client::media::InputMedia;
+
+    let mut copy_results = Vec::with_capacity(copy_peers.len());
+    for &target in copy_peers {
+        if reusable.is_empty() {
+            copy_results.push(Err(BotError::Upload(
+                "sent album contained no reusable media handles".into(),
+            )));
+            continue;
+        }
+        let res = retry_upload_rpc(cancelled, secrets, || {
+            let copy_album: Vec<InputMedia> = reusable
+                .iter()
+                .map(|(cap, m)| InputMedia::new().caption(cap).copy_media(m))
+                .collect();
+            bot.send_album(target, copy_album)
+        })
+        .await;
+        match res {
+            Ok(_) => copy_results.push(Ok(())),
+            Err(e) => copy_results.push(Err(BotError::Upload(format!(
+                "failed to copy album to target chat: {}",
+                redact_error(&e, secrets)
+            )))),
+        }
+    }
+    copy_results
+}
+
 /// Same as [`upload_media_group_to_targets`], also returning the first sent message ID.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_media_group_to_targets_with_id<F, Fut>(
@@ -542,17 +1049,83 @@ pub async fn upload_media_group_to_targets_with_id<F, Fut>(
     items: &[AlbumItem],
     cancelled: Arc<AtomicBool>,
     secrets: Arc<[String]>,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<(u64, Option<i32>, Vec<Result<(), BotError>>), BotError>
 where
     F: FnMut(UploadProgress) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send,
 {
-    use grammers_client::media::InputMedia;
-
     if items.is_empty() {
         return Ok((0, None, Vec::new()));
     }
+    let cancel_copy = Arc::clone(&cancelled);
+    let (total_all, sent_msgs) = upload_media_group_raw(
+        client,
+        primary_peer,
+        items,
+        cancelled,
+        &secrets,
+        on_progress,
+    )
+    .await?;
+    let primary_msg_id = sent_msgs.iter().flatten().next().map(|m| m.id());
+
+    let copy_results = if copy_peers.is_empty() {
+        Vec::new()
+    } else {
+        let reusable: Vec<(String, grammers_client::media::Media)> = sent_msgs
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, maybe_msg)| {
+                let m = maybe_msg?.media()?;
+                let cap = items
+                    .get(idx)
+                    .map(|it| it.caption.clone())
+                    .unwrap_or_default();
+                Some((cap, m))
+            })
+            .collect();
+        copy_album_to_peers(client, &reusable, copy_peers, &cancel_copy, &secrets).await
+    };
+
+    Ok((total_all, primary_msg_id, copy_results))
+}
+
+async fn upload_media_group_send_only<F, Fut>(
+    client: &Client,
+    primary_peer: PeerRef,
+    items: &[AlbumItem],
+    cancelled: Arc<AtomicBool>,
+    secrets: &[String],
+    on_progress: F,
+) -> Result<(u64, Vec<i32>), BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    if items.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let (total_all, sent_msgs) =
+        upload_media_group_raw(client, primary_peer, items, cancelled, secrets, on_progress)
+            .await?;
+    let ids = sent_msgs.into_iter().flatten().map(|m| m.id()).collect();
+    Ok((total_all, ids))
+}
+
+async fn upload_media_group_raw<F, Fut>(
+    client: &Client,
+    primary_peer: PeerRef,
+    items: &[AlbumItem],
+    cancelled: Arc<AtomicBool>,
+    secrets: &[String],
+    mut on_progress: F,
+) -> Result<(u64, Vec<Option<grammers_client::message::Message>>), BotError>
+where
+    F: FnMut(UploadProgress) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    use grammers_client::media::InputMedia;
     let mut total_all = 0u64;
     let mut sizes = Vec::with_capacity(items.len());
     for item in items {
@@ -574,7 +1147,6 @@ where
     let start = Instant::now();
     let uploaded_base = Arc::new(AtomicU64::new(0));
     let mut uploaded_so_far = 0u64;
-    let mut album_medias = Vec::with_capacity(items.len());
 
     // Live 1s progress ticker across all album items so multi-GB albums never look frozen at 0%.
     let cur_item_counter: Arc<tokio::sync::RwLock<Arc<AtomicU64>>> =
@@ -616,6 +1188,17 @@ where
         }
     });
 
+    struct PreparedAlbumMedia<'a> {
+        item: &'a AlbumItem,
+        kind: UploadKind,
+        uploaded: grammers_client::media::Uploaded,
+        thumb: Option<grammers_client::media::Uploaded>,
+        duration: Duration,
+        w: i32,
+        h: i32,
+    }
+
+    let mut prepared: Vec<PreparedAlbumMedia<'_>> = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             let _ = stop_tx.send(());
@@ -641,122 +1224,137 @@ where
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "media.bin".to_owned())
             });
-        let file = match File::open(&item.path).await {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = stop_tx.send(());
-                let _ = reporter.await;
-                return Err(BotError::Upload(format!("cannot open file: {e}")));
+
+        let mut upload_attempt = 0usize;
+        let uploaded = loop {
+            let file = match File::open(&item.path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    let _ = stop_tx.send(());
+                    let _ = reporter.await;
+                    return Err(BotError::Upload(format!("cannot open file: {e}")));
+                }
+            };
+            let counter = Arc::new(AtomicU64::new(0));
+            *cur_item_counter.write().await = Arc::clone(&counter);
+            let mut reader = ProgressReader::new(file, Arc::clone(&counter));
+            let attempt_res = tokio::select! {
+                res = client.upload_stream(&mut reader, sz_usize, fname.clone()) => {
+                    res.map_err(|e| BotError::Upload(format!("MTProto upload failed: {}", redact_error(&e, secrets))))
+                }
+                () = wait_cancelled(Arc::clone(&cancelled)) => {
+                    Err(BotError::Upload("Stopped by User!".into()))
+                }
+            };
+            match attempt_res {
+                Ok(u) => break u,
+                Err(err) => {
+                    if cancelled.load(Ordering::Relaxed) || upload_attempt >= MAX_UPLOAD_RPC_RETRIES
+                    {
+                        let _ = stop_tx.send(());
+                        let _ = reporter.await;
+                        return Err(err);
+                    }
+                    let err_s = err.to_string();
+                    let delay = if let Some(wait_secs) = parse_flood_wait_secs(&err_s)
+                        && wait_secs <= MAX_UPLOAD_FLOOD_WAIT_SECS
+                    {
+                        flood_wait_delay(wait_secs)
+                    } else if is_transient_upload_error(&err_s) {
+                        Duration::from_secs(2 * u64::try_from(upload_attempt + 1).unwrap_or(1))
+                    } else {
+                        let _ = stop_tx.send(());
+                        let _ = reporter.await;
+                        return Err(err);
+                    };
+                    upload_attempt += 1;
+                    tracing::warn!(
+                        attempt = upload_attempt,
+                        delay_secs = delay.as_secs(),
+                        error = %err_s,
+                        "recoverable album item upload_stream failure; retrying"
+                    );
+                    if !sleep_or_cancel(delay, &cancelled).await {
+                        let _ = stop_tx.send(());
+                        let _ = reporter.await;
+                        return Err(BotError::Upload("Stopped by User!".into()));
+                    }
+                }
             }
         };
-        let counter = Arc::new(AtomicU64::new(0));
-        *cur_item_counter.write().await = Arc::clone(&counter);
-        let mut reader = ProgressReader::new(file, Arc::clone(&counter));
-        let upload_res = tokio::select! {
-            res = client.upload_stream(&mut reader, sz_usize, fname) => {
-                res.map_err(|e| BotError::Upload(format!("MTProto upload failed: {}", redact_error(&e, &secrets))))
-            }
-            () = wait_cancelled(Arc::clone(&cancelled)) => {
-                Err(BotError::Upload("Stopped by User!".into()))
-            }
-        };
-        let uploaded = match upload_res {
-            Ok(u) => u,
-            Err(e) => {
-                let _ = stop_tx.send(());
-                let _ = reporter.await;
-                return Err(e);
-            }
-        };
+
         uploaded_so_far = uploaded_so_far.saturating_add(sz);
         uploaded_base.store(uploaded_so_far, Ordering::Relaxed);
         cur_item_counter.read().await.store(0, Ordering::Relaxed);
 
         let kind = choose_upload_kind(&item.path, item.as_document);
         let thumb = if matches!(kind, UploadKind::Video | UploadKind::File) {
-            upload_thumbnail_best_effort(client, item.thumbnail_path.as_deref(), &secrets).await
+            upload_thumbnail_best_effort(client, item.thumbnail_path.as_deref(), secrets).await
         } else {
             None
         };
-        let mut im = InputMedia::new().caption(&item.caption);
-        im = match kind {
-            UploadKind::Photo => im.photo(uploaded),
-            UploadKind::Video => {
-                let (duration, w, h) = probe_video_meta(&item.path).await;
-                let mut m = im
-                    .mime_type(video_mime_type(&item.path))
-                    .document(uploaded)
-                    .attribute(Attribute::Video {
-                        round_message: false,
-                        supports_streaming: true,
-                        duration,
-                        w,
-                        h,
-                    });
-                if let Some(t) = thumb {
-                    m = m.thumbnail(t);
-                }
-                m
-            }
-            UploadKind::File => {
-                let mut m = im.file(uploaded);
-                if let Some(t) = thumb {
-                    m = m.thumbnail(t);
-                }
-                m
-            }
+        let (duration, w, h) = if kind == UploadKind::Video {
+            probe_video_meta(&item.path).await
+        } else {
+            (Duration::ZERO, 0, 0)
         };
-        album_medias.push(im);
+        prepared.push(PreparedAlbumMedia {
+            item,
+            kind,
+            uploaded,
+            thumb,
+            duration,
+            w,
+            h,
+        });
     }
 
     let _ = stop_tx.send(());
     let _ = reporter.await;
 
-    let sent_msgs = client
-        .send_album(primary_peer, album_medias)
-        .await
-        .map_err(|e| {
-            BotError::Upload(format!(
-                "failed to send album: {}",
-                redact_error(&e, &secrets)
-            ))
-        })?;
-    let primary_msg_id = sent_msgs.iter().flatten().next().map(|m| m.id());
-
-    let mut copy_results = Vec::with_capacity(copy_peers.len());
-    if !copy_peers.is_empty() {
-        let mut reusable: Vec<(String, grammers_client::media::Media)> = Vec::new();
-        for (idx, maybe_msg) in sent_msgs.into_iter().enumerate() {
-            if let Some(m) = maybe_msg.and_then(|msg| msg.media()) {
-                let cap = items
-                    .get(idx)
-                    .map(|it| it.caption.clone())
-                    .unwrap_or_default();
-                reusable.push((cap, m));
-            }
-        }
-        for &target in copy_peers {
-            if reusable.is_empty() {
-                copy_results.push(Err(BotError::Upload(
-                    "sent album contained no reusable media handles".into(),
-                )));
-                continue;
-            }
-            let copy_album: Vec<InputMedia> = reusable
-                .iter()
-                .map(|(cap, m)| InputMedia::new().caption(cap).copy_media(m))
-                .collect();
-            match client.send_album(target, copy_album).await {
-                Ok(_) => copy_results.push(Ok(())),
-                Err(e) => copy_results.push(Err(BotError::Upload(format!(
-                    "failed to copy album to target chat: {}",
-                    redact_error(&e, &secrets)
-                )))),
-            }
-        }
-    }
-
-    Ok((total_all, primary_msg_id, copy_results))
+    let sent_msgs = retry_upload_rpc(&cancelled, secrets, || {
+        let medias: Vec<InputMedia> = prepared
+            .iter()
+            .map(|p| {
+                let im = InputMedia::new().caption(&p.item.caption);
+                match p.kind {
+                    UploadKind::Photo => im.photo(p.uploaded.clone()),
+                    UploadKind::Video => {
+                        let mut m = im
+                            .mime_type(video_mime_type(&p.item.path))
+                            .document(p.uploaded.clone())
+                            .attribute(Attribute::Video {
+                                round_message: false,
+                                supports_streaming: true,
+                                duration: p.duration,
+                                w: p.w,
+                                h: p.h,
+                            });
+                        if let Some(t) = &p.thumb {
+                            m = m.thumbnail(t.clone());
+                        }
+                        m
+                    }
+                    UploadKind::File => {
+                        let mut m = im.file(p.uploaded.clone());
+                        if let Some(t) = &p.thumb {
+                            m = m.thumbnail(t.clone());
+                        }
+                        m
+                    }
+                }
+            })
+            .collect();
+        client.send_album(primary_peer, medias)
+    })
+    .await
+    .map_err(|e| {
+        BotError::Upload(format!(
+            "failed to send album: {}",
+            redact_error(&e, secrets)
+        ))
+    })?;
+    Ok((total_all, sent_msgs))
 }
 
 #[cfg(test)]
@@ -823,6 +1421,94 @@ mod tests {
             parse_ffprobe_kv("width=1920\nheight=1080\nduration=12.5\n"),
             (Duration::from_secs_f64(12.5), 1920, 1080)
         );
+    }
+
+    #[test]
+    fn hybrid_route_requires_oversized_file_premium_user_and_dump_peers() {
+        let bot_max = 2_097_152_000;
+        assert!(!should_use_user_client(
+            bot_max, bot_max, true, true, true, true
+        ));
+        assert!(!should_use_user_client(
+            bot_max + 1,
+            bot_max,
+            false,
+            true,
+            true,
+            true
+        ));
+        assert!(!should_use_user_client(
+            bot_max + 1,
+            bot_max,
+            true,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_use_user_client(
+            bot_max + 1,
+            bot_max,
+            true,
+            true,
+            false,
+            true
+        ));
+        assert!(!should_use_user_client(
+            bot_max + 1,
+            bot_max,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(should_use_user_client(
+            bot_max + 1,
+            bot_max,
+            true,
+            true,
+            true,
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_upload_rpc_retries_flood_wait_and_transient_then_stops() {
+        use std::sync::atomic::AtomicUsize;
+
+        let cancel = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        let ok = retry_upload_rpc(&cancel, &[], || {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            async move { if n == 0 { Err("FLOOD_WAIT_0") } else { Ok(42) } }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ok, 42);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Permanent errors must fail immediately without retries.
+        let perm_calls = AtomicUsize::new(0);
+        let err = retry_upload_rpc(&cancel, &[], || {
+            perm_calls.fetch_add(1, Ordering::Relaxed);
+            async { Err::<(), &str>("RPC error 400 PEER_ID_INVALID") }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("PEER_ID_INVALID"));
+        assert_eq!(perm_calls.load(Ordering::Relaxed), 1);
+
+        // Cancelled operations must stop without retrying.
+        let cancel_true = AtomicBool::new(true);
+        let c_calls = AtomicUsize::new(0);
+        assert!(
+            retry_upload_rpc(&cancel_true, &[], || {
+                c_calls.fetch_add(1, Ordering::Relaxed);
+                async { Err::<(), &str>("FLOOD_WAIT_0") }
+            })
+            .await
+            .is_err()
+        );
+        assert_eq!(c_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

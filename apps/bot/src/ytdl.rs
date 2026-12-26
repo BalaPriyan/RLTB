@@ -22,11 +22,11 @@ use mltb_downloader::rdlp::{
 };
 use mltb_macros::format_duration_compact;
 use mltb_scheduler::{TaskRecord, TaskStatus};
-use mltb_security::redact_error;
+use mltb_security::{AccessPolicy, redact_error};
 use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
 use mltb_uploader::telegram::{
-    AlbumItem, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error,
-    upload_file_to_targets_with_id, upload_media_group_to_targets_with_id,
+    AlbumItem, HybridUploadContext, MAX_ALBUM_ITEMS, UploadOptions, is_dm_unreachable_error,
+    upload_file_hybrid_with_id, upload_media_group_hybrid_with_id,
 };
 use rdlp::Extracted;
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -41,6 +41,7 @@ use crate::transfer_opts::{
     ensure_dm_started, is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption,
     resolve_upload_targets, split_file_if_needed_with_progress,
 };
+use crate::user_client::UserSessionHandle;
 
 /// Maximum number of concurrent cached format-selection menus.
 const MAX_SESSIONS: usize = 100;
@@ -95,6 +96,7 @@ pub struct YtdlManager {
     queues: QueueLimits,
     disk_tracker: Arc<DiskTracker>,
     db: Option<Arc<MongoDatabase>>,
+    user_session: Option<Arc<UserSessionHandle>>,
     known_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
     sessions: Mutex<HashMap<String, YtdlSession>>,
     next_id: AtomicU64,
@@ -111,6 +113,7 @@ impl YtdlManager {
         queues: QueueLimits,
         disk_tracker: Arc<DiskTracker>,
         db: Option<Arc<MongoDatabase>>,
+        user_session: Option<Arc<UserSessionHandle>>,
         secrets: Arc<[String]>,
     ) -> Self {
         Self {
@@ -121,6 +124,7 @@ impl YtdlManager {
             queues,
             disk_tracker,
             db,
+            user_session,
             known_peers: RwLock::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -516,7 +520,15 @@ impl YtdlManager {
     }
 
     /// Handle `yq:*` callback queries for Python-parity `YtSelection` menus.
-    pub async fn handle_callback(&self, query: &CallbackQuery, parts: &[&str]) {
+    ///
+    /// Quality selection and navigation are restricted to the requester; cancelling (`cx`) is
+    /// allowed for the requester, bot owner, or sudo users.
+    pub async fn handle_callback(
+        &self,
+        query: &CallbackQuery,
+        parts: &[&str],
+        access: &AccessPolicy,
+    ) {
         let tpl = ui();
         let op = parts.get(1).copied().unwrap_or("");
         let sid = parts.get(2).copied().unwrap_or("");
@@ -534,7 +546,7 @@ impl YtdlManager {
             match map.get_mut(sid) {
                 None => Decision::Expired,
                 Some(session) => {
-                    if session.owner_user_id != clicker {
+                    if !can_handle_ytdl_callback(session.owner_user_id, clicker, op, access) {
                         Decision::Forbidden
                     } else {
                         match op {
@@ -695,39 +707,21 @@ impl YtdlManager {
             .effective_for_user(session.owner_user_id)
             .await;
 
-        // Pre-flight upload capability + disk check BEFORE spawning rdlp download.
-        let est_size = estimate_selected_format_size(&info, &qual);
-        if let Err(err) = check_upload_capability(
-            est_size.as_ref().map(std::slice::from_ref),
-            effective_settings.leech_split_size,
-            has_user_session,
-        ) {
-            let _ = cmd_msg.reply(html_message(&escape_html(&err))).await;
-            return;
-        }
-        let free_now = mltb_telemetry::SystemStats::quick_status().await.disk_free;
-        let peak = est_size.map_or(0, |sz| {
-            peak_disk_bytes_for_files(&[sz], effective_settings.leech_split_size)
-        });
-        let reserve = if peak > 0 {
-            peak
-        } else {
-            RESERVE_UNKNOWN_TASK_BYTES
-        };
-        let _disk_guard = match self.disk_tracker.try_reserve(free_now, peak, reserve) {
-            Ok(g) => g,
-            Err(err) => {
-                let text = format!("❌ {}", escape_html(&err));
-                let _ = cmd_msg.reply(html_message(&text)).await;
-                return;
-            }
-        };
-
-        let has_user_session = self.settings_store.has_user_session();
-        let effective_settings = self
+        let dump_configured = effective_settings.leech_dump_chat != 0
+            && effective_settings.leech_dump_chat != session.owner_user_id.unwrap_or(0);
+        let pre_bot_dump_peer = self
             .settings_store
-            .effective_for_user(session.owner_user_id)
+            .resolve_dump_peer(effective_settings.leech_dump_chat, &self.known_peers)
             .await;
+        let pre_user_dump_peer = match &self.user_session {
+            Some(us) if dump_configured && us.is_premium => {
+                us.resolve_dump_peer(effective_settings.leech_dump_chat)
+                    .await
+            }
+            _ => None,
+        };
+        let dump_ready =
+            dump_configured && pre_bot_dump_peer.is_some() && pre_user_dump_peer.is_some();
 
         // Pre-flight upload capability + disk check BEFORE spawning rdlp download.
         let est_size = estimate_selected_format_size(&info, &qual);
@@ -735,6 +729,8 @@ impl YtdlManager {
             est_size.as_ref().map(std::slice::from_ref),
             effective_settings.leech_split_size,
             has_user_session,
+            dump_configured,
+            dump_ready,
         ) {
             let _ = cmd_msg.reply(html_message(&escape_html(&err))).await;
             return;
@@ -1070,10 +1066,42 @@ impl YtdlManager {
                 return;
             }
         };
-        let dump_peer = self
-            .settings_store
-            .resolve_dump_peer(effective_settings.leech_dump_chat, &self.known_peers)
-            .await;
+        let dump_peer = match pre_bot_dump_peer {
+            Some(p) => Some(p),
+            None => {
+                self.settings_store
+                    .resolve_dump_peer(effective_settings.leech_dump_chat, &self.known_peers)
+                    .await
+            }
+        };
+        let user_dump_peer = match pre_user_dump_peer {
+            Some(p) => Some(p),
+            None if dump_configured && has_user_session => match &self.user_session {
+                Some(us) => {
+                    us.resolve_dump_peer(effective_settings.leech_dump_chat)
+                        .await
+                }
+                None => None,
+            },
+            None => None,
+        };
+        let hybrid_upload_ctx = HybridUploadContext {
+            bot: client.clone(),
+            user: self.user_session.as_ref().map(|u| u.client.clone()),
+            user_dump_peer,
+            bot_dump_peer: dump_peer,
+            user_is_premium: has_user_session,
+            bot_max_bytes: mltb_config::MAX_BOT_UPLOAD_BYTES,
+        };
+        let active_max_file_bytes = if has_user_session
+            && dump_configured
+            && dump_peer.is_some()
+            && user_dump_peer.is_some()
+        {
+            mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES
+        } else {
+            mltb_config::MAX_BOT_UPLOAD_BYTES
+        };
         if effective_settings.leech_dump_chat != 0 && dump_peer.is_none() {
             warn!(
                 dump_chat = effective_settings.leech_dump_chat,
@@ -1171,7 +1199,7 @@ impl YtdlManager {
                     caption,
                     file_name: Some(final_name),
                     as_document: effective_settings.as_document || was_split,
-                    max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                    max_file_bytes: Some(active_max_file_bytes),
                     thumbnail_path: effective_settings.thumbnail_path.clone(),
                 });
             }
@@ -1187,8 +1215,8 @@ impl YtdlManager {
                 let up_tasks = Arc::clone(&self.status_ui.tasks);
                 let up_status_ui = Arc::clone(&self.status_ui);
                 let up_cancelled = Arc::clone(&cancelled);
-                match upload_media_group_to_targets_with_id(
-                    &client,
+                match upload_media_group_hybrid_with_id(
+                    &hybrid_upload_ctx,
                     primary_peer,
                     copy_peers,
                     chunk,
@@ -1297,11 +1325,11 @@ impl YtdlManager {
                 let opts = UploadOptions {
                     as_document: effective_settings.as_document || was_split,
                     file_name: Some(final_name),
-                    max_file_bytes: Some(mltb_config::MAX_BOT_UPLOAD_BYTES),
+                    max_file_bytes: Some(active_max_file_bytes),
                     thumbnail_path: effective_settings.thumbnail_path.clone(),
                 };
-                match upload_file_to_targets_with_id(
-                    &client,
+                match upload_file_hybrid_with_id(
+                    &hybrid_upload_ctx,
                     primary_peer,
                     copy_peers,
                     part_path,
@@ -1418,14 +1446,16 @@ impl YtdlManager {
                     Some(m) => html_message(&text).reply_markup(m),
                     None => html_message(&text),
                 };
-                let _ = cmd_msg.reply(msg).await;
+                crate::leech::reply_html_with_retry(&cmd_msg, msg, &self.secrets, "ytdl.summary")
+                    .await;
             }
             Some(clean) => {
                 let bot_username = self.settings_store.bot_username().await;
                 let text = if dm_unreachable {
                     tpl.get("dm.unreachable_error").to_owned()
                 } else {
-                    let safe_err = escape_html(&clean);
+                    let truncated = crate::leech::truncate_error_for_telegram(&clean, 1800);
+                    let safe_err = escape_html(truncated);
                     tpl.render("common.error_prefix", &[("error", &safe_err)])
                 };
                 let msg = if dm_unreachable {
@@ -1436,7 +1466,13 @@ impl YtdlManager {
                 } else {
                     html_message(&text)
                 };
-                let _ = cmd_msg.reply(msg).await;
+                crate::leech::reply_html_with_retry(
+                    &cmd_msg,
+                    msg,
+                    &self.secrets,
+                    "ytdl.upload_error",
+                )
+                .await;
             }
         }
         self.status_ui.cleanup_if_empty(chat_id).await;
@@ -1461,6 +1497,7 @@ impl YtdlManager {
             self.status_ui.tasks.remove(task_id).await;
             return;
         }
+        warn!(task_id, mid, chat_id, error = %err, "ytdl task failed");
         let _ = tokio::fs::remove_dir_all(out_dir).await;
         self.status_ui.tasks.remove(task_id).await;
         if self.settings_store.incomplete_notifier().await
@@ -1470,24 +1507,33 @@ impl YtdlManager {
         {
             warn!(link = %link, error = %rm_err, "failed to remove failed ytdl task from MongoDB");
         }
-        let safe_err = escape_html(err);
+        let safe_err = escape_html(crate::leech::truncate_error_for_telegram(err, 1800));
         let text = ui().render("common.error_prefix", &[("error", &safe_err)]);
-        for attempt in 0..5 {
-            match cmd_msg.reply(html_message(&text)).await {
-                Ok(_) => break,
-                Err(send_err) => {
-                    let s = redact_error(&send_err, &self.secrets);
-                    if !crate::leech::is_transient_mtproto_error(&s) || attempt == 4 {
-                        warn!(task_id, chat_id, error = %s, "failed to send ytdl error notice");
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                }
-            }
-        }
+        crate::leech::reply_html_with_retry(
+            cmd_msg,
+            html_message(&text),
+            &self.secrets,
+            "ytdl.finish_error",
+        )
+        .await;
         self.status_ui.cleanup_if_empty(chat_id).await;
         self.status_ui.update_status(chat_id, true).await;
     }
+}
+
+/// Return whether `clicker` may act on a pending `/ytdl` menu owned by `owner_user_id`.
+///
+/// Only the exact non-zero requester may browse/pick formats; owner and sudo may also cancel (`cx`).
+fn can_handle_ytdl_callback(
+    owner_user_id: Option<i64>,
+    clicker: Option<i64>,
+    op: &str,
+    access: &AccessPolicy,
+) -> bool {
+    if op == "cx" {
+        return crate::status_ui::can_control_task(owner_user_id, clicker, access);
+    }
+    matches!((owner_user_id, clicker), (Some(owner), Some(actor)) if owner == actor && actor != 0)
 }
 
 /// Best-effort estimate of total selected format size from extracted `rdlp` metadata
@@ -1538,6 +1584,29 @@ fn estimate_selected_format_size(info: &rdlp::Info, qual: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ytdl_callback_auth_restricts_selection_and_allows_admin_cancel() {
+        let access = AccessPolicy {
+            owner_id: 99,
+            sudo_users: [88].into_iter().collect(),
+            ..AccessPolicy::default()
+        };
+
+        // Selection ops: only exact requester.
+        assert!(can_handle_ytdl_callback(Some(10), Some(10), "bv", &access));
+        assert!(!can_handle_ytdl_callback(Some(10), Some(20), "bv", &access));
+        assert!(!can_handle_ytdl_callback(Some(10), Some(99), "bv", &access));
+        assert!(!can_handle_ytdl_callback(Some(10), Some(88), "bv", &access));
+        assert!(!can_handle_ytdl_callback(None, None, "bv", &access));
+
+        // Cancel op: requester, owner, or sudo only.
+        assert!(can_handle_ytdl_callback(Some(10), Some(10), "cx", &access));
+        assert!(can_handle_ytdl_callback(Some(10), Some(99), "cx", &access));
+        assert!(can_handle_ytdl_callback(Some(10), Some(88), "cx", &access));
+        assert!(!can_handle_ytdl_callback(Some(10), Some(20), "cx", &access));
+        assert!(!can_handle_ytdl_callback(None, None, "cx", &access));
+    }
 
     #[test]
     fn builds_supergroup_task_message_link_only() {

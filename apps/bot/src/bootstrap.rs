@@ -33,6 +33,7 @@ use crate::settings_store::{
 };
 use crate::status_ui::StatusUi;
 use crate::transfer_opts::{DiskTracker, QueueLimits};
+use crate::user_client::{UserSessionHandle, connect_user_session};
 use crate::ytdl::YtdlManager;
 
 /// Initialized runtime dependencies ready for the update loop.
@@ -41,6 +42,7 @@ pub struct Bootstrapped {
     pub handle: SenderPoolFatHandle,
     pub updates: Receiver<UpdatesLike>,
     pub pool_task: JoinHandle<()>,
+    pub user_session: Option<Arc<UserSessionHandle>>,
     pub ctx: Arc<BotContext>,
     pub access_store: Arc<AccessStore>,
     pub settings_store: Arc<SettingsStore>,
@@ -122,6 +124,12 @@ fn apply_db_config_overrides(config: &mut Config, doc: &mltb_database::bson::Doc
     }
     if let Ok(v) = doc.get_bool("SPLIT_EXT_SUFFIX") {
         config.split_ext_suffix = v;
+    }
+    if let Ok(v) = doc.get_str("EXCLUDED_EXTENSIONS") {
+        config.excluded_extensions = mltb_config::environment::parse_extensions(v);
+    }
+    if let Ok(v) = doc.get_str("INCLUDED_EXTENSIONS") {
+        config.included_extensions = mltb_config::environment::parse_extensions(v);
     }
     if let Ok(v) = doc.get_str("NAME_SUBSTITUTE") {
         config.name_substitute = mltb_config::environment::parse_name_substitutions(v);
@@ -228,10 +236,6 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
     ];
     if has_user_session {
         secret_list.push(config.user_session_string.clone());
-        warn!(
-            default_split_bytes = mltb_config::MAX_USER_PREMIUM_UPLOAD_BYTES,
-            "USER_SESSION_STRING is set (default split 4000 MiB), but user-session MTProto upload transport is not implemented yet; bot uploads cap at 2000 MiB (2097152000 bytes)."
-        );
     }
     let secrets: Arc<[String]> = Arc::from(secret_list);
 
@@ -275,12 +279,16 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         .map_err(|e| BotError::MtProto(redact_error(&e, &secrets)))?;
     let bot_username = me.username().unwrap_or_default().to_owned();
     let bot_id = me.id().bot_api_dialog_id().unwrap_or(0);
+    let user_session = connect_user_session(&config, &secrets).await;
+    let user_premium_ready = user_session.as_ref().is_some_and(|u| u.is_premium);
     info!(
         bot_id,
         username = %bot_username,
         database = %config.database_name,
         status_interval_secs = config.status_update_interval,
         log_file = %config.log_file,
+        user_session_connected = user_session.is_some(),
+        user_premium = user_premium_ready,
         "Bot started (MTProto / grammers + MongoSession)! Waiting for commands (Ctrl+C to stop)..."
     );
 
@@ -346,7 +354,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         Arc::clone(&secrets),
     ));
     settings_store.set_bot_username(bot_username).await;
-    settings_store.set_has_user_session(has_user_session);
+    settings_store.set_has_user_session(user_premium_ready);
     settings_store.set_session(session).await;
     settings_store.load_users_from_db().await;
     let rss = Arc::new(RssManager::new(
@@ -370,6 +378,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         queues.clone(),
         Arc::clone(&disk_tracker),
         db.clone(),
+        user_session.clone(),
         Arc::clone(&secrets),
     ));
     let ytdl = Arc::new(YtdlManager::new(
@@ -379,6 +388,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         queues,
         disk_tracker,
         db.clone(),
+        user_session.clone(),
         Arc::clone(&secrets),
     ));
 
@@ -387,6 +397,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         handle,
         updates,
         pool_task,
+        user_session,
         ctx,
         access_store,
         settings_store,
@@ -496,6 +507,8 @@ mod tests {
             "STATUS_LIMIT": 8_i64,
             "AS_DOCUMENT": true,
             "INCOMPLETE_TASK_NOTIFIER": true,
+            "EXCLUDED_EXTENSIONS": "txt log",
+            "INCLUDED_EXTENSIONS": "mp4 mkv",
             "NAME_SUBSTITUTE": "foo/bar/s",
             "BOT_TOKEN": "hijack",
         };
@@ -503,6 +516,10 @@ mod tests {
         assert_eq!(cfg.status_limit, 8);
         assert!(cfg.as_document);
         assert!(cfg.incomplete_task_notifier);
+        assert!(cfg.excluded_extensions.contains("txt"));
+        assert!(cfg.excluded_extensions.contains("log"));
+        assert!(cfg.included_extensions.contains("mp4"));
+        assert!(cfg.included_extensions.contains("mkv"));
         assert_eq!(format_name_sub_rules(&cfg.name_substitute), "foo/bar/s");
         assert_eq!(cfg.bot_token, "7480227009:super_secret_token");
     }
