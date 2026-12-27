@@ -9,7 +9,7 @@ use std::future::Future;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use librqbit::api::TorrentIdOrHash;
@@ -335,6 +335,8 @@ pub struct TorrentEngine {
     http_client: reqwest::Client,
     metadata_timeout_secs: Arc<AtomicU64>,
     stall_timeout_secs: Arc<AtomicU64>,
+    peer_limit: Arc<AtomicUsize>,
+    request_window: Arc<AtomicUsize>,
     session: Arc<OnceCell<Arc<Session>>>,
 }
 
@@ -358,6 +360,8 @@ impl TorrentEngine {
             http_client,
             metadata_timeout_secs: Arc::new(AtomicU64::new(timeouts.metadata.as_secs())),
             stall_timeout_secs: Arc::new(AtomicU64::new(timeouts.stall.as_secs())),
+            peer_limit: Arc::new(AtomicUsize::new(TORRENT_PEER_LIMIT)),
+            request_window: Arc::new(AtomicUsize::new(TORRENT_MAX_REQUEST_WINDOW)),
             session: Arc::new(OnceCell::new()),
         }
     }
@@ -367,6 +371,23 @@ impl TorrentEngine {
         self.metadata_timeout_secs
             .store(metadata_secs, Ordering::Relaxed);
         self.stall_timeout_secs.store(stall_secs, Ordering::Relaxed);
+    }
+
+    /// Update per-torrent peer limit (`20..=500`) and request window (`64..=1024`) live.
+    pub fn set_tuning(&self, peer_limit: usize, request_window: usize) {
+        self.peer_limit
+            .store(peer_limit.clamp(20, 500), Ordering::Relaxed);
+        self.request_window
+            .store(request_window.clamp(64, 1024), Ordering::Relaxed);
+    }
+
+    /// Snapshot current `(peer_limit, request_window)` tuning values.
+    #[must_use]
+    pub fn tuning(&self) -> (usize, usize) {
+        (
+            self.peer_limit.load(Ordering::Relaxed),
+            self.request_window.load(Ordering::Relaxed),
+        )
     }
 
     /// Snapshot current metadata and stall timeouts.
@@ -521,10 +542,18 @@ impl TorrentEngine {
 
         let started = Instant::now();
         let session = self.get_session().await?;
+        let (live_peer_limit, live_req_window) = self.tuning();
         let opts = AddTorrentOptions {
             paused: start_paused,
             overwrite: true,
             output_folder: Some(files_dir.to_string_lossy().into_owned()),
+            peer_limit: Some(live_peer_limit),
+            peer_opts: Some(PeerConnectionOptions {
+                connect_timeout: Some(Duration::from_secs(10)),
+                read_write_timeout: Some(Duration::from_secs(20)),
+                keep_alive_interval: Some(Duration::from_secs(60)),
+                max_request_window: Some(live_req_window),
+            }),
             ..AddTorrentOptions::default()
         };
 

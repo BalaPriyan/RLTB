@@ -58,6 +58,8 @@ const BOT_VAR_KEYS: &[&str] = &[
     "HTTP_CONNECTIONS",
     "TORRENT_METADATA_TIMEOUT",
     "TORRENT_STALL_TIMEOUT",
+    "TORRENT_PEER_LIMIT",
+    "TORRENT_REQUEST_WINDOW",
     "RSS_DELAY",
     "RSS_CHAT",
 ];
@@ -157,6 +159,8 @@ pub struct RuntimeSettings {
     pub http_connections: usize,
     pub torrent_metadata_timeout: u64,
     pub torrent_stall_timeout: u64,
+    pub torrent_peer_limit: usize,
+    pub torrent_request_window: usize,
     pub incomplete_task_notifier: bool,
     pub rss_delay: u64,
     pub rss_chat: i64,
@@ -218,6 +222,8 @@ impl RuntimeSettings {
             "HTTP_CONNECTIONS": i64::try_from(self.http_connections).unwrap_or(8),
             "TORRENT_METADATA_TIMEOUT": i64::try_from(self.torrent_metadata_timeout).unwrap_or(120),
             "TORRENT_STALL_TIMEOUT": i64::try_from(self.torrent_stall_timeout).unwrap_or(300),
+            "TORRENT_PEER_LIMIT": i64::try_from(self.torrent_peer_limit).unwrap_or(200),
+            "TORRENT_REQUEST_WINDOW": i64::try_from(self.torrent_request_window).unwrap_or(512),
             "INCOMPLETE_TASK_NOTIFIER": self.incomplete_task_notifier,
             "RSS_DELAY": i64::try_from(self.rss_delay).unwrap_or(600),
             "RSS_CHAT": self.rss_chat,
@@ -562,11 +568,15 @@ impl SettingsStore {
         *self.user_session.write().await = user_session;
     }
 
-    /// Attach the shared `TorrentEngine` so timeout changes take effect immediately.
+    /// Attach the shared `TorrentEngine` so timeout & swarm tuning changes take effect immediately.
     pub async fn set_torrent_engine(
         &self,
         torrent_engine: Arc<mltb_downloader::torrent::TorrentEngine>,
     ) {
+        let g = self.global.read().await;
+        torrent_engine.set_timeouts(g.torrent_metadata_timeout, g.torrent_stall_timeout);
+        torrent_engine.set_tuning(g.torrent_peer_limit, g.torrent_request_window);
+        drop(g);
         *self.torrent_engine.write().await = Some(torrent_engine);
     }
 
@@ -986,6 +996,28 @@ impl SettingsStore {
                 g.torrent_stall_timeout = n;
                 n.to_string()
             }
+            "TORRENT_PEER_LIMIT" => {
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_TORRENT_PEER_LIMIT
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter peer count (20..=500) or - for default".to_owned())?
+                }
+                .clamp(20, 500);
+                g.torrent_peer_limit = n;
+                n.to_string()
+            }
+            "TORRENT_REQUEST_WINDOW" => {
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_TORRENT_REQUEST_WINDOW
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter block window (64..=1024) or - for default".to_owned())?
+                }
+                .clamp(64, 1024);
+                g.torrent_request_window = n;
+                n.to_string()
+            }
             "RSS_DELAY" => {
                 let n = if val == "-" {
                     mltb_config::DEFAULT_RSS_DELAY
@@ -1014,11 +1046,13 @@ impl SettingsStore {
         let (umax, bmax) = (g.user_max_tasks, g.bot_max_tasks);
         let upload_conns = g.upload_connections;
         let (t_meta, t_stall) = (g.torrent_metadata_timeout, g.torrent_stall_timeout);
+        let (t_peers, t_win) = (g.torrent_peer_limit, g.torrent_request_window);
         let update_queues = matches!(key, "QUEUE_ALL" | "QUEUE_DOWNLOAD" | "QUEUE_UPLOAD");
         let update_limits = matches!(key, "BOT_MAX_TASKS" | "USER_MAX_TASKS");
         let update_upload_conns = key == "UPLOAD_CONNECTIONS";
         let update_torrent_timeouts =
             matches!(key, "TORRENT_METADATA_TIMEOUT" | "TORRENT_STALL_TIMEOUT");
+        let update_torrent_tuning = matches!(key, "TORRENT_PEER_LIMIT" | "TORRENT_REQUEST_WINDOW");
         let truncate_tasks = key == "INCOMPLETE_TASK_NOTIFIER" && !g.incomplete_task_notifier;
         drop(g);
 
@@ -1040,6 +1074,9 @@ impl SettingsStore {
         }
         if update_torrent_timeouts && let Some(engine) = self.torrent_engine.read().await.as_ref() {
             engine.set_timeouts(t_meta, t_stall);
+        }
+        if update_torrent_tuning && let Some(engine) = self.torrent_engine.read().await.as_ref() {
+            engine.set_tuning(t_peers, t_win);
         }
         if key == "RSS_DELAY" {
             self.rss_notify.notify_waiters();
@@ -1093,6 +1130,8 @@ impl SettingsStore {
             "HTTP_CONNECTIONS" => g.http_connections.to_string(),
             "TORRENT_METADATA_TIMEOUT" => g.torrent_metadata_timeout.to_string(),
             "TORRENT_STALL_TIMEOUT" => g.torrent_stall_timeout.to_string(),
+            "TORRENT_PEER_LIMIT" => g.torrent_peer_limit.to_string(),
+            "TORRENT_REQUEST_WINDOW" => g.torrent_request_window.to_string(),
             "RSS_DELAY" => g.rss_delay.to_string(),
             "RSS_CHAT" => g.rss_chat.to_string(),
             _ => return None,
@@ -1195,6 +1234,7 @@ impl SettingsStore {
         }
         if let Some(engine) = self.torrent_engine.read().await.as_ref() {
             engine.set_timeouts(base.torrent_metadata_timeout, base.torrent_stall_timeout);
+            engine.set_tuning(base.torrent_peer_limit, base.torrent_request_window);
         }
         *self.global.write().await = base.clone();
         self.rss_notify.notify_waiters();
@@ -1537,6 +1577,14 @@ impl SettingsStore {
             "TORRENT_STALL_TIMEOUT" => format!(
                 "\n<i>Seconds (60..=3600, 0 = disable, - = default {}).</i>",
                 mltb_config::DEFAULT_TORRENT_STALL_TIMEOUT_SECS
+            ),
+            "TORRENT_PEER_LIMIT" => format!(
+                "\n<i>Peers per torrent (20..=500, - = default {}). Live.</i>",
+                mltb_config::DEFAULT_TORRENT_PEER_LIMIT
+            ),
+            "TORRENT_REQUEST_WINDOW" => format!(
+                "\n<i>16 KiB block window per peer (64..=1024, - = default {}). Live.</i>",
+                mltb_config::DEFAULT_TORRENT_REQUEST_WINDOW
             ),
             _ => String::new(),
         };
@@ -2279,6 +2327,8 @@ mod tests {
             http_connections: 8,
             torrent_metadata_timeout: 120,
             torrent_stall_timeout: 300,
+            torrent_peer_limit: 200,
+            torrent_request_window: 512,
             incomplete_task_notifier: false,
             rss_delay: 600,
             rss_chat: 0,
@@ -2554,6 +2604,8 @@ mod tests {
             ("RSS_DELAY", "1800", "600"),
             ("TORRENT_METADATA_TIMEOUT", "0", "120"),
             ("TORRENT_STALL_TIMEOUT", "0", "300"),
+            ("TORRENT_PEER_LIMIT", "350", "200"),
+            ("TORRENT_REQUEST_WINDOW", "768", "512"),
         ] {
             assert_eq!(store.apply_bot_setting(k, val).await.unwrap(), val);
             assert_eq!(

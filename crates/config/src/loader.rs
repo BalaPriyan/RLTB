@@ -43,6 +43,12 @@ pub const DEFAULT_TORRENT_METADATA_TIMEOUT_SECS: u64 = 120;
 /// Default BitTorrent stall timeout in seconds (`TORRENT_STALL_TIMEOUT`, `0` disables).
 pub const DEFAULT_TORRENT_STALL_TIMEOUT_SECS: u64 = 300;
 
+/// Default maximum peers per torrent (`TORRENT_PEER_LIMIT`, `20..=500`).
+pub const DEFAULT_TORRENT_PEER_LIMIT: usize = 200;
+
+/// Default max in-flight 16 KiB block requests per peer (`TORRENT_REQUEST_WINDOW`, `64..=1024`).
+pub const DEFAULT_TORRENT_REQUEST_WINDOW: usize = 512;
+
 /// Normalize `TORRENT_METADATA_TIMEOUT`: `0` disables, otherwise clamp to `30..=3600` seconds.
 #[must_use]
 pub const fn normalize_torrent_metadata_timeout(secs: u64) -> u64 {
@@ -175,6 +181,10 @@ pub struct Config {
     pub torrent_metadata_timeout: u64,
     /// BitTorrent stall timeout in seconds (`0` disables).
     pub torrent_stall_timeout: u64,
+    /// Maximum peers per torrent (`TORRENT_PEER_LIMIT`, `20..=500`).
+    pub torrent_peer_limit: usize,
+    /// Maximum in-flight 16 KiB block requests per peer (`TORRENT_REQUEST_WINDOW`, `64..=1024`).
+    pub torrent_request_window: usize,
     /// Optional MongoDB connection URI (`DATABASE_URL`).
     pub database_url: String,
     /// MongoDB database name (`DATABASE_NAME`, default `"mltb"`).
@@ -302,6 +312,20 @@ impl Config {
                 DEFAULT_TORRENT_STALL_TIMEOUT_SECS,
                 BotError::Config
             )?),
+            torrent_peer_limit: parse_env!(
+                "TORRENT_PEER_LIMIT",
+                usize,
+                DEFAULT_TORRENT_PEER_LIMIT,
+                BotError::Config
+            )?
+            .clamp(20, 500),
+            torrent_request_window: parse_env!(
+                "TORRENT_REQUEST_WINDOW",
+                usize,
+                DEFAULT_TORRENT_REQUEST_WINDOW,
+                BotError::Config
+            )?
+            .clamp(64, 1024),
             database_url: optional_env!("DATABASE_URL", ""),
             database_name: optional_env!("DATABASE_NAME", DEFAULT_DATABASE_NAME),
             incomplete_task_notifier: environment::bool_from_env(

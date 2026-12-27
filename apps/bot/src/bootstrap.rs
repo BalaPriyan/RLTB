@@ -90,6 +90,8 @@ fn build_non_secret_config_doc(config: &Config) -> mltb_database::bson::Document
         "HTTP_CONNECTIONS": i64::try_from(config.http_connections).unwrap_or(8),
         "TORRENT_METADATA_TIMEOUT": i64::try_from(config.torrent_metadata_timeout).unwrap_or(120),
         "TORRENT_STALL_TIMEOUT": i64::try_from(config.torrent_stall_timeout).unwrap_or(300),
+        "TORRENT_PEER_LIMIT": i64::try_from(config.torrent_peer_limit).unwrap_or(200),
+        "TORRENT_REQUEST_WINDOW": i64::try_from(config.torrent_request_window).unwrap_or(512),
         "DATABASE_NAME": &config.database_name,
         "INCOMPLETE_TASK_NOTIFIER": config.incomplete_task_notifier,
         "RSS_DELAY": i64::try_from(config.rss_delay).unwrap_or(600),
@@ -191,6 +193,16 @@ fn apply_db_config_overrides(config: &mut Config, doc: &mltb_database::bson::Doc
         && let Ok(n) = u64::try_from(v)
     {
         config.torrent_stall_timeout = mltb_config::normalize_torrent_stall_timeout(n);
+    }
+    if let Ok(v) = doc.get_i64("TORRENT_PEER_LIMIT")
+        && let Ok(n) = usize::try_from(v)
+    {
+        config.torrent_peer_limit = n.clamp(20, 500);
+    }
+    if let Ok(v) = doc.get_i64("TORRENT_REQUEST_WINDOW")
+        && let Ok(n) = usize::try_from(v)
+    {
+        config.torrent_request_window = n.clamp(64, 1024);
     }
     if let Ok(v) = doc.get_bool("INCOMPLETE_TASK_NOTIFIER") {
         config.incomplete_task_notifier = v;
@@ -393,6 +405,8 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         http_connections: config.http_connections,
         torrent_metadata_timeout: config.torrent_metadata_timeout,
         torrent_stall_timeout: config.torrent_stall_timeout,
+        torrent_peer_limit: config.torrent_peer_limit,
+        torrent_request_window: config.torrent_request_window,
         incomplete_task_notifier: config.incomplete_task_notifier,
         rss_delay: config.rss_delay,
         rss_chat: config.rss_chat,
@@ -560,6 +574,8 @@ mod tests {
             http_connections: 8,
             torrent_metadata_timeout: 120,
             torrent_stall_timeout: 300,
+            torrent_peer_limit: 200,
+            torrent_request_window: 512,
             database_url: "mongodb+srv://secret_uri".into(),
             database_name: "mltb".into(),
             incomplete_task_notifier: false,
@@ -591,6 +607,8 @@ mod tests {
             "HTTP_CONNECTIONS": 12_i64,
             "TORRENT_METADATA_TIMEOUT": 180_i64,
             "TORRENT_STALL_TIMEOUT": 420_i64,
+            "TORRENT_PEER_LIMIT": 320_i64,
+            "TORRENT_REQUEST_WINDOW": 768_i64,
             "BOT_TOKEN": "hijack",
         };
         apply_db_config_overrides(&mut cfg, &overrides);
@@ -607,6 +625,8 @@ mod tests {
         assert_eq!(cfg.http_connections, 12);
         assert_eq!(cfg.torrent_metadata_timeout, 180);
         assert_eq!(cfg.torrent_stall_timeout, 420);
+        assert_eq!(cfg.torrent_peer_limit, 320);
+        assert_eq!(cfg.torrent_request_window, 768);
 
         let disable_overrides = doc! {
             "TORRENT_METADATA_TIMEOUT": 0_i64,

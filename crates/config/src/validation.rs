@@ -72,6 +72,8 @@ mod tests {
             http_connections: 8,
             torrent_metadata_timeout: 120,
             torrent_stall_timeout: 300,
+            torrent_peer_limit: 200,
+            torrent_request_window: 512,
             database_url: "mongodb://localhost:27017".into(),
             database_name: "mltb".into(),
             incomplete_task_notifier: false,
