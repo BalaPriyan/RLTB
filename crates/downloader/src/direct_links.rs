@@ -41,6 +41,51 @@ pub async fn resolve_direct_link(
         });
     }
 
+    // HuggingFace blob -> resolve direct download
+    if let Some(hf) = rewrite_huggingface_url(trimmed) {
+        return Ok(ResolvedDirectLink {
+            url: hf,
+            host_label: "huggingface",
+            suggested_name: None,
+        });
+    }
+
+    // GitLab blob -> raw
+    if let Some(gl) = rewrite_gitlab_blob_url(trimmed) {
+        return Ok(ResolvedDirectLink {
+            url: gl,
+            host_label: "gitlab-raw",
+            suggested_name: None,
+        });
+    }
+
+    // Codeberg src -> raw
+    if let Some(cb) = rewrite_codeberg_url(trimmed) {
+        return Ok(ResolvedDirectLink {
+            url: cb,
+            host_label: "codeberg-raw",
+            suggested_name: None,
+        });
+    }
+
+    // SourceForge project download -> autoselect direct mirror
+    if let Some(sf) = rewrite_sourceforge_url(trimmed) {
+        return Ok(ResolvedDirectLink {
+            url: sf,
+            host_label: "sourceforge",
+            suggested_name: None,
+        });
+    }
+
+    // OneDrive / SharePoint share link -> force download=1
+    if let Some(od) = rewrite_onedrive_url(trimmed) {
+        return Ok(ResolvedDirectLink {
+            url: od,
+            host_label: "onedrive",
+            suggested_name: None,
+        });
+    }
+
     // Dropbox share link -> force dl=1
     if lower.contains("dropbox.com/") {
         return Ok(ResolvedDirectLink {
@@ -155,6 +200,95 @@ pub fn rewrite_github_blob_url(url: &str) -> Option<String> {
     Some(format!(
         "https://raw.githubusercontent.com/{owner_repo}/{path_clean}"
     ))
+}
+
+/// Rewrite HuggingFace `/blob/` URLs to `/resolve/` direct download endpoints.
+#[must_use]
+pub fn rewrite_huggingface_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("https://huggingface.co/") && !lower.starts_with("http://huggingface.co/")
+    {
+        return None;
+    }
+    let idx = lower.find("/blob/")?;
+    let prefix = &url[..idx];
+    let suffix = &url[idx + "/blob/".len()..];
+    let clean = suffix.split('#').next().unwrap_or(suffix);
+    Some(format!("{prefix}/resolve/{clean}"))
+}
+
+/// Rewrite GitLab `/-/blob/` URLs to `/-/raw/`.
+#[must_use]
+pub fn rewrite_gitlab_blob_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("https://gitlab.com/") && !lower.starts_with("http://gitlab.com/") {
+        return None;
+    }
+    let idx = lower.find("/-/blob/")?;
+    let prefix = &url[..idx];
+    let suffix = &url[idx + "/-/blob/".len()..];
+    let clean = suffix.split(['?', '#']).next().unwrap_or(suffix);
+    Some(format!("{prefix}/-/raw/{clean}"))
+}
+
+/// Rewrite Codeberg `/src/branch/` or `/src/tag/` URLs to `/raw/...`.
+#[must_use]
+pub fn rewrite_codeberg_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("https://codeberg.org/") && !lower.starts_with("http://codeberg.org/") {
+        return None;
+    }
+    for marker in ["/src/branch/", "/src/tag/"] {
+        if let Some(idx) = lower.find(marker) {
+            let prefix = &url[..idx];
+            let kind = &marker["/src/".len()..];
+            let suffix = &url[idx + marker.len()..];
+            let clean = suffix.split(['?', '#']).next().unwrap_or(suffix);
+            return Some(format!("{prefix}/raw/{kind}{clean}"));
+        }
+    }
+    None
+}
+
+/// Rewrite SourceForge project file `/download` URLs to `downloads.sourceforge.net` autoselect.
+#[must_use]
+pub fn rewrite_sourceforge_url(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://sourceforge.net/projects/")
+        .or_else(|| url.strip_prefix("http://sourceforge.net/projects/"))?;
+    let (project, after_files) = rest.split_once("/files/")?;
+    if project.is_empty() || after_files.is_empty() {
+        return None;
+    }
+    let clean = after_files.split(['?', '#']).next().unwrap_or(after_files);
+    let file_path = clean.strip_suffix("/download").unwrap_or(clean);
+    if file_path.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "https://downloads.sourceforge.net/project/{project}/{file_path}?use_mirror=autoselect"
+    ))
+}
+
+/// Append `download=1` to OneDrive / SharePoint share links.
+#[must_use]
+pub fn rewrite_onedrive_url(url: &str) -> Option<String> {
+    let lower = url.to_ascii_lowercase();
+    let is_od = lower.starts_with("https://1drv.ms/")
+        || lower.starts_with("http://1drv.ms/")
+        || lower.contains(".sharepoint.com/");
+    if !is_od {
+        return None;
+    }
+    if lower.contains("download=1") {
+        return Some(url.to_owned());
+    }
+    let base = url.split('#').next().unwrap_or(url);
+    if base.contains('?') {
+        Some(format!("{base}&download=1"))
+    } else {
+        Some(format!("{base}?download=1"))
+    }
 }
 
 /// Rewrite a Dropbox share URL so it returns the raw file (`dl=1`).
@@ -393,5 +527,36 @@ mod tests {
         );
         let real_prompt = r#"<div class="passwordPrompt"><form></form></div>"#;
         assert!(has_password_prompt_div(real_prompt));
+
+        assert_eq!(
+            rewrite_huggingface_url("https://huggingface.co/org/repo/blob/main/model.bin")
+                .as_deref(),
+            Some("https://huggingface.co/org/repo/resolve/main/model.bin")
+        );
+        assert_eq!(
+            rewrite_gitlab_blob_url("https://gitlab.com/group/proj/-/blob/main/app.tar.gz")
+                .as_deref(),
+            Some("https://gitlab.com/group/proj/-/raw/main/app.tar.gz")
+        );
+        assert_eq!(
+            rewrite_codeberg_url("https://codeberg.org/user/repo/src/branch/main/file.zip")
+                .as_deref(),
+            Some("https://codeberg.org/user/repo/raw/branch/main/file.zip")
+        );
+        assert_eq!(
+            rewrite_sourceforge_url(
+                "https://sourceforge.net/projects/foo/files/v1/app.zip/download"
+            )
+            .as_deref(),
+            Some("https://downloads.sourceforge.net/project/foo/v1/app.zip?use_mirror=autoselect")
+        );
+        assert_eq!(
+            rewrite_onedrive_url("https://1drv.ms/u/s!abc?e=xyz").as_deref(),
+            Some("https://1drv.ms/u/s!abc?e=xyz&download=1")
+        );
+        assert_eq!(
+            rewrite_onedrive_url("https://tenant.sharepoint.com/:u:/g/personal/a").as_deref(),
+            Some("https://tenant.sharepoint.com/:u:/g/personal/a?download=1")
+        );
     }
 }

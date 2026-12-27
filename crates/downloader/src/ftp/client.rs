@@ -17,8 +17,9 @@ use tracing::info;
 use crate::ftp::url::{FtpTarget, parse_ftp_url};
 use crate::http::sanitize_filename;
 
-const BUFFER_BYTES: usize = 512 * 1024;
-const WRITE_BUF_BYTES: usize = 1024 * 1024;
+const BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Progress snapshot emitted during FTP / FTPS download.
@@ -225,10 +226,17 @@ where
             let _ = ftp.quit().await;
             return Err(BotError::Download("Stopped by User!".into()));
         }
-        let n = reader
-            .read(&mut buf)
-            .await
-            .map_err(|e| BotError::Download(format!("FTP read failed: {e}")))?;
+        let n = match tokio::time::timeout(STALL_TIMEOUT, reader.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(BotError::Download(format!("FTP read failed: {e}"))),
+            Err(_) => {
+                let _ = file.flush().await;
+                let _ = ftp.quit().await;
+                return Err(BotError::Download(
+                    "FTP transfer stalled (no data received for 60s)".into(),
+                ));
+            }
+        };
         if n == 0 {
             break;
         }

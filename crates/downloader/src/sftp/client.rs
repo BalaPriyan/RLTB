@@ -16,8 +16,9 @@ use tracing::{info, warn};
 use crate::http::sanitize_filename;
 use crate::sftp::url::parse_sftp_url;
 
-const BUFFER_BYTES: usize = 512 * 1024;
-const WRITE_BUF_BYTES: usize = 1024 * 1024;
+const BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Progress snapshot emitted during SFTP download.
@@ -492,10 +493,17 @@ where
             let _ = sftp.close().await;
             return Err(BotError::Download("Stopped by User!".into()));
         }
-        let n = remote_file
-            .read(&mut buf)
-            .await
-            .map_err(|e| BotError::Download(format!("SFTP read failed: {e}")))?;
+        let n = match tokio::time::timeout(STALL_TIMEOUT, remote_file.read(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(BotError::Download(format!("SFTP read failed: {e}"))),
+            Err(_) => {
+                let _ = local_file.flush().await;
+                let _ = sftp.close().await;
+                return Err(BotError::Download(
+                    "SFTP transfer stalled (no data received for 60s)".into(),
+                ));
+            }
+        };
         if n == 0 {
             break;
         }
