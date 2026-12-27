@@ -1,5 +1,6 @@
 //! Pure-Rust SSH / SFTP streaming downloader backed by `russh` + `russh-sftp`.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,15 +9,20 @@ use std::time::{Duration, Instant};
 
 use mltb_core::BotError;
 use russh::client;
-use russh_sftp::client::SftpSession;
-use russh_sftp::protocol::OpenFlags;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
+use russh_sftp::client::RawSftpSession;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tracing::{info, warn};
 
 use crate::http::sanitize_filename;
 use crate::sftp::url::parse_sftp_url;
 
-const BUFFER_BYTES: usize = 2 * 1024 * 1024;
+/// Number of concurrent `FXP_READ` requests kept in flight over a single SFTP channel.
+/// Eliminates the stop-and-wait RTT bottleneck (typically 5x-10x faster on WAN links).
+const SFTP_PIPELINE_DEPTH: usize = 16;
+const DEFAULT_SFTP_CHUNK_BYTES: u32 = 64 * 1024;
+const MAX_SFTP_CHUNK_BYTES: u32 = 256 * 1024;
 const WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
@@ -458,60 +464,186 @@ where
         .await
         .map_err(|e| BotError::Download(format!("SFTP subsystem request failed: {e}")))?;
 
-    let sftp = SftpSession::new(channel.into_stream())
+    let raw_sftp = Arc::new(RawSftpSession::new(channel.into_stream()));
+    raw_sftp.set_timeout(STALL_TIMEOUT.as_secs());
+    raw_sftp
+        .init()
         .await
         .map_err(|e| BotError::Download(format!("SFTP init failed: {e}")))?;
 
-    let total = sftp
-        .metadata(&target.remote_path)
+    let total = raw_sftp
+        .stat(&target.remote_path)
         .await
         .ok()
-        .and_then(|m| m.size);
+        .and_then(|a| a.attrs.size);
     if let Err(err) = on_size_check(total) {
-        let _ = sftp.close().await;
+        let _ = raw_sftp.close_session();
         return Err(err);
     }
 
-    let mut remote_file = sftp
-        .open_with_flags(&target.remote_path, OpenFlags::READ)
+    let chunk_size: u32 = raw_sftp
+        .limits()
+        .await
+        .ok()
+        .filter(|l| l.max_read_len > 0)
+        .and_then(|l| u32::try_from(l.max_read_len).ok())
+        .map_or(DEFAULT_SFTP_CHUNK_BYTES, |v| {
+            v.clamp(32 * 1024, MAX_SFTP_CHUNK_BYTES)
+        });
+
+    let handle_msg = raw_sftp
+        .open(
+            &target.remote_path,
+            OpenFlags::READ,
+            FileAttributes::empty(),
+        )
         .await
         .map_err(|e| BotError::Download(format!("SFTP open failed: {e}")))?;
+    let handle = handle_msg.handle;
 
     let raw_local = tokio::fs::File::create(&dest)
         .await
         .map_err(|e| BotError::Download(format!("cannot create SFTP output file: {e}")))?;
     let mut local_file = BufWriter::with_capacity(WRITE_BUF_BYTES, raw_local);
 
-    let mut buf = vec![0u8; BUFFER_BYTES];
+    type InFlightRead = (
+        u64,
+        u32,
+        tokio::task::JoinHandle<Result<Vec<u8>, SftpError>>,
+    );
+    let mut in_flight: VecDeque<InFlightRead> = VecDeque::with_capacity(SFTP_PIPELINE_DEPTH);
+    let mut next_offset = 0u64;
+    let mut eof_scheduled = false;
     let mut downloaded = 0u64;
     let mut last_emit = Instant::now();
 
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            let _ = local_file.shutdown().await;
-            let _ = tokio::fs::remove_file(&dest).await;
-            let _ = sftp.close().await;
-            return Err(BotError::Download("Stopped by User!".into()));
-        }
-        let n = match tokio::time::timeout(STALL_TIMEOUT, remote_file.read(&mut buf)).await {
-            Ok(Ok(n)) => n,
-            Ok(Err(e)) => return Err(BotError::Download(format!("SFTP read failed: {e}"))),
-            Err(_) => {
-                let _ = local_file.flush().await;
-                let _ = sftp.close().await;
-                return Err(BotError::Download(
-                    "SFTP transfer stalled (no data received for 60s)".into(),
-                ));
+    let queue_reads =
+        |queue: &mut VecDeque<InFlightRead>, cursor: &mut u64, eof: &mut bool| {
+            while !*eof && queue.len() < SFTP_PIPELINE_DEPTH {
+                if let Some(t) = total {
+                    if *cursor >= t {
+                        *eof = true;
+                        break;
+                    }
+                    let rem = t - *cursor;
+                    let req_len = rem.min(u64::from(chunk_size)) as u32;
+                    let off = *cursor;
+                    *cursor = cursor.saturating_add(u64::from(req_len));
+                    let sftp_ref = Arc::clone(&raw_sftp);
+                    let h = handle.clone();
+                    let jh = tokio::spawn(async move {
+                        sftp_ref.read(h, off, req_len).await.map(|d| d.data)
+                    });
+                    queue.push_back((off, req_len, jh));
+                } else {
+                    let off = *cursor;
+                    let req_len = chunk_size;
+                    *cursor = cursor.saturating_add(u64::from(req_len));
+                    let sftp_ref = Arc::clone(&raw_sftp);
+                    let h = handle.clone();
+                    let jh = tokio::spawn(async move {
+                        sftp_ref.read(h, off, req_len).await.map(|d| d.data)
+                    });
+                    queue.push_back((off, req_len, jh));
+                }
             }
         };
-        if n == 0 {
+
+    queue_reads(&mut in_flight, &mut next_offset, &mut eof_scheduled);
+
+    let mut transfer_err: Option<BotError> = None;
+    let mut reached_eof = false;
+    while let Some((slot_off, req_len, jh)) = in_flight.pop_front() {
+        if cancelled.load(Ordering::Relaxed) {
+            jh.abort();
+            transfer_err = Some(BotError::Download("Stopped by User!".into()));
             break;
         }
-        local_file
-            .write_all(&buf[..n])
+        let data = match tokio::time::timeout(STALL_TIMEOUT, jh).await {
+            Ok(Ok(Ok(bytes))) => bytes,
+            Ok(Ok(Err(SftpError::Status(st)))) if st.status_code == StatusCode::Eof => {
+                break;
+            }
+            Ok(Ok(Err(e))) => {
+                transfer_err = Some(BotError::Download(format!("SFTP read failed: {e}")));
+                break;
+            }
+            Ok(Err(join_err)) => {
+                transfer_err = Some(BotError::Download(format!(
+                    "SFTP worker failed: {join_err}"
+                )));
+                break;
+            }
+            Err(_) => {
+                transfer_err = Some(BotError::Download(
+                    "SFTP transfer stalled (no data received for 60s)".into(),
+                ));
+                break;
+            }
+        };
+
+        if data.is_empty() {
+            break;
+        }
+
+        if let Err(e) = local_file.write_all(&data).await {
+            transfer_err = Some(BotError::Download(format!("SFTP disk write failed: {e}")));
+            break;
+        }
+        let mut written = u64::try_from(data.len()).unwrap_or(0);
+        downloaded = downloaded.saturating_add(written);
+
+        // Handle rare short reads from servers whose read cap is below the requested chunk size.
+        while written < u64::from(req_len) && !reached_eof {
+            if cancelled.load(Ordering::Relaxed) {
+                transfer_err = Some(BotError::Download("Stopped by User!".into()));
+                break;
+            }
+            let tail_off = slot_off.saturating_add(written);
+            let tail_len = (u64::from(req_len) - written) as u32;
+            match tokio::time::timeout(
+                STALL_TIMEOUT,
+                raw_sftp.read(handle.clone(), tail_off, tail_len),
+            )
             .await
-            .map_err(|e| BotError::Download(format!("SFTP disk write failed: {e}")))?;
-        downloaded = downloaded.saturating_add(u64::try_from(n).unwrap_or(0));
+            {
+                Ok(Ok(d)) if !d.data.is_empty() => {
+                    if let Err(e) = local_file.write_all(&d.data).await {
+                        transfer_err =
+                            Some(BotError::Download(format!("SFTP disk write failed: {e}")));
+                        break;
+                    }
+                    let got = u64::try_from(d.data.len()).unwrap_or(0);
+                    written = written.saturating_add(got);
+                    downloaded = downloaded.saturating_add(got);
+                }
+                Ok(Ok(_)) => {
+                    reached_eof = true;
+                    break;
+                }
+                Ok(Err(SftpError::Status(st))) if st.status_code == StatusCode::Eof => {
+                    reached_eof = true;
+                    break;
+                }
+                Ok(Err(e)) => {
+                    transfer_err = Some(BotError::Download(format!("SFTP read failed: {e}")));
+                    break;
+                }
+                Err(_) => {
+                    transfer_err = Some(BotError::Download(
+                        "SFTP transfer stalled (no data received for 60s)".into(),
+                    ));
+                    break;
+                }
+            }
+        }
+        if transfer_err.is_some() {
+            break;
+        }
+
+        if !reached_eof {
+            queue_reads(&mut in_flight, &mut next_offset, &mut eof_scheduled);
+        }
 
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
@@ -534,13 +666,25 @@ where
         }
     }
 
+    for (_, _, orphan) in in_flight {
+        orphan.abort();
+    }
+
+    if let Some(err) = transfer_err {
+        let _ = local_file.shutdown().await;
+        let _ = tokio::fs::remove_file(&dest).await;
+        let _ = raw_sftp.close(handle).await;
+        let _ = raw_sftp.close_session();
+        return Err(err);
+    }
+
     local_file
         .flush()
         .await
         .map_err(|e| BotError::Download(format!("SFTP disk flush failed: {e}")))?;
     drop(local_file);
-    let _ = remote_file.shutdown().await;
-    let _ = sftp.close().await;
+    let _ = raw_sftp.close(handle).await;
+    let _ = raw_sftp.close_session();
 
     Ok(SftpDownloadResult {
         path: dest,
