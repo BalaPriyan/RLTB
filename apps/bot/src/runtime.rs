@@ -173,7 +173,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                                             .await;
                                                         return;
                                                     }
-                                                    format!("❌ {}", escape_html(&e))
+                                                    format!("✕ {}", escape_html(&e))
                                                 }
                                             }
                                         }
@@ -223,7 +223,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                                             .await;
                                                         return;
                                                     }
-                                                    format!("❌ {}", escape_html(&e))
+                                                    format!("✕ {}", escape_html(&e))
                                                 }
                                             }
                                         }
@@ -270,7 +270,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                                             mltb_telegram::ButtonPosition::Body,
                                                         );
                                                         let err_text = format!(
-                                                            "<b>{key}</b>\n❌ {}\n<i>Try again or send </i><code>-</code><i> to reset. (60s)</i>",
+                                                            "<b>{key}</b>\n✕ {}\n<i>Try again or send </i><code>-</code><i> to reset. (60s)</i>",
                                                             escape_html(&e)
                                                         );
                                                         let _ = p
@@ -294,7 +294,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                                             .await;
                                                         return;
                                                     }
-                                                    format!("❌ {}", escape_html(&e))
+                                                    format!("✕ {}", escape_html(&e))
                                                 }
                                             }
                                         }
@@ -330,7 +330,7 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                                     }
                                                     return;
                                                 }
-                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                                Err(e) => format!("✕ {}", escape_html(&e)),
                                             }
                                         }
                                     }
@@ -341,8 +341,8 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                                 .to_owned()
                                         } else {
                                             match rss.subscribe(uid, chat_id, raw).await {
-                                                Ok(msg) => format!("✅ {msg}"),
-                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                                Ok(msg) => format!("✓ {msg}"),
+                                                Err(e) => format!("✕ {}", escape_html(&e)),
                                             }
                                         }
                                     }

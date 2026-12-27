@@ -326,12 +326,12 @@ fn check_bulk_task_slots(
         let rem = bot_max.saturating_sub(active_bot);
         if rem == 0 {
             return Err(format!(
-                "❌ Bot task limit reached (<code>{bot_max}</code> active tasks)."
+                "✕ Bot task limit reached (<code>{bot_max}</code> active tasks)."
             ));
         }
         if requested > rem {
             return Err(format!(
-                "❌ Bot task limit allows at most <code>{rem}</code> more task(s) right now (requested <code>{requested}</code>). Slice with <code>/leech -b 1:{rem}</code> or wait."
+                "✕ Bot task limit allows at most <code>{rem}</code> more task(s) right now (requested <code>{requested}</code>). Slice with <code>/leech -b 1:{rem}</code> or wait."
             ));
         }
     }
@@ -339,12 +339,12 @@ fn check_bulk_task_slots(
         let rem = user_max.saturating_sub(active_user);
         if rem == 0 {
             return Err(format!(
-                "❌ Your active task limit reached (<code>{user_max}</code>)."
+                "✕ Your active task limit reached (<code>{user_max}</code>)."
             ));
         }
         if requested > rem {
             return Err(format!(
-                "❌ Your task limit allows at most <code>{rem}</code> more task(s) right now (requested <code>{requested}</code>). Slice with <code>/leech -b 1:{rem}</code> or wait."
+                "✕ Your task limit allows at most <code>{rem}</code> more task(s) right now (requested <code>{requested}</code>). Slice with <code>/leech -b 1:{rem}</code> or wait."
             ));
         }
     }
@@ -784,7 +784,7 @@ impl LeechManager {
         if bot_max > 0 && self.status_ui.tasks.len().await >= bot_max {
             let _ = message
                 .reply(html_message(&format!(
-                    "❌ Bot task limit reached (<code>{bot_max}</code> active tasks)."
+                    "✕ Bot task limit reached (<code>{bot_max}</code> active tasks)."
                 )))
                 .await;
             return;
@@ -795,7 +795,7 @@ impl LeechManager {
         {
             let _ = message
                 .reply(html_message(&format!(
-                    "❌ Your active task limit reached (<code>{user_max}</code>)."
+                    "✕ Your active task limit reached (<code>{user_max}</code>)."
                 )))
                 .await;
             return;
@@ -844,7 +844,7 @@ impl LeechManager {
         ) {
             Ok(g) => Arc::new(std::sync::Mutex::new(g)),
             Err(err) => {
-                let text = format!("❌ {}", escape_html(&err));
+                let text = format!("✕ {}", escape_html(&err));
                 let _ = message.reply(html_message(&text)).await;
                 return;
             }

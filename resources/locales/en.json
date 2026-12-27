@@ -16,13 +16,13 @@
     "best_audios": "Best Audios",
     "all_added_tasks": "All Added Tasks",
     "my_tasks": "My Tasks",
-    "status_overview": "📜",
+    "status_overview": "≡",
     "status_prev": "<<",
     "status_next": ">>",
-    "status_refresh": "♻️",
-    "status_cancel_prefix": "✖ ",
-    "status_force_prefix": "⚡ ",
-    "log_display": "📑 Log Display",
+    "status_refresh": "↻",
+    "status_cancel_prefix": "✕ ",
+    "status_force_prefix": "» ",
+    "log_display": "≡ Log Display",
     "start_bot_dm": "Start Bot in DM",
     "open_bot_dm": "Open Bot DM"
   },
@@ -36,29 +36,29 @@
     "cancelled_notice": "Bot is <b>{reason}</b>. Cancelled <b>{count}</b> active task(s)."
   },
   "users": {
-    "header": "<b>👥 Users ({count})</b>\n{lines}",
-    "empty": "<b>👥 Users</b>\n<i>No users found.</i>",
+    "header": "<b>Users ({count})</b>\n{lines}",
+    "empty": "<b>Users</b>\n<i>No users found.</i>",
     "file_caption": "Users list"
   },
   "rss": {
-    "menu_header": "<b>📡 RSS Feeds</b>\n<b>Active:</b> <code>{count}</code> · <b>Every:</b> <code>{delay}s</code>\n<b>Target:</b> <code>{rss_chat}</code>",
+    "menu_header": "<b>RSS Feeds</b>\n<b>Active:</b> <code>{count}</code> · <b>Every:</b> <code>{delay}s</code>\n<b>Target:</b> <code>{rss_chat}</code>",
     "subscribe_prompt": "<b>Add RSS Feed</b>\nSend: <code>Title https://feed-url [-inf w1|w2] [-exf w3|w4]</code>\n<i>(60s timeout)</i>",
     "empty": "<i>No RSS subscriptions yet.</i>",
-    "list_header": "<b>📡 Your RSS Subscriptions</b>\n",
+    "list_header": "<b>Your RSS Subscriptions</b>\n",
     "list_empty": "<i>No items found.</i>",
-    "latest_header": "<b>📰 Latest from {title}</b>\n",
-    "subscribed": "✅ Subscribed: <b>{title}</b> ({count} item(s))",
-    "paused_all": "⏸ All feeds paused.",
-    "resumed_all": "▶️ All feeds resumed.",
-    "deleted_all": "🗑 All subscriptions deleted.",
-    "truncated": "🗑 All RSS feeds cleared.",
+    "latest_header": "<b>Latest from {title}</b>\n",
+    "subscribed": "✓ Subscribed: <b>{title}</b> ({count} item(s))",
+    "paused_all": "‖ All feeds paused.",
+    "resumed_all": "▸ All feeds resumed.",
+    "deleted_all": "✕ All subscriptions deleted.",
+    "truncated": "✕ All RSS feeds cleared.",
     "not_found": "Feed not found.",
     "already_deleted": "Feed already deleted."
   },
   "leech": {
     "fetching_metadata": "Fetching metadata...",
     "bulk_empty": "No valid links found. Reply to a list of links or a <code>.txt</code> file with <code>/leech -b [start:end]</code>.",
-    "bulk_queued": "📦 Queued <b>{count}</b> task(s). Track progress in /status.",
+    "bulk_queued": "▪ Queued <b>{count}</b> task(s). Track progress in /status.",
     "bulk_dump_suffix": "",
     "summary": "<b>{name}</b>\n<b>Size:</b> {size} · <b>Files:</b> {files}\n<b>Time:</b> {total_time} <i>(DL: {dl_time} · UL: {ul_time})</i>\n<b>Sent to:</b> {sent_to}{warn_line}",
     "sent_both": "Your DM",
@@ -67,15 +67,15 @@
     "html_warning": "\n<i>Tip: Server returned a web page — try /ytdl or a direct download link.</i>"
   },
   "common": {
-    "unauthorized_command": "⚠️ You are not authorized to use this command.",
-    "owner_only": "⚠️ This command is for admins only.",
+    "unauthorized_command": "▲ You are not authorized to use this command.",
+    "owner_only": "▲ This command is for admins only.",
     "not_yours": "Not Yours!",
-    "error_prefix": "❌ {error}",
-    "unknown_peer": "❌ Cannot send to this chat."
+    "error_prefix": "✕ {error}",
+    "unknown_peer": "✕ Cannot send to this chat."
   },
   "start": {
     "authorized": "<b>Welcome, {first_name}!</b>\n\nSend me a link or reply to a file with <code>/leech{suffix}</code> and I'll deliver it privately to your DM.\n\n<b>Quick Start</b>\n• <code>/leech{suffix} &lt;link&gt;</code> — Download any file or torrent\n• <code>/ytdl{suffix} &lt;url&gt;</code> — Download video or audio\n• <code>/status{suffix}</code> — Check active downloads\n• <code>/usetting{suffix}</code> — Personal preferences\n• <code>/help{suffix}</code> — Full command guide",
-    "unauthorized": "<b>{app_name}</b>\n\n⚠️ You are not authorized to use this bot.",
+    "unauthorized": "<b>{app_name}</b>\n\n▲ You are not authorized to use this bot.",
     "default_name": "there"
   },
   "help": {
@@ -114,56 +114,56 @@
     "leech": "<b>/leech{suffix}</b> (<code>/l{suffix}</code>) — Download links &amp; files to your DM\n\n• Direct links, Pixeldrain, GitHub, Dropbox, Google Drive, MediaFire\n• Magnets, <code>.torrent</code> URLs, or reply to a <code>.torrent</code> file\n• FTP / FTPS / SFTP links\n• Reply to any Telegram file with <code>/leech{suffix} [-n name]</code>\n• Bulk mode: <code>/leech{suffix} -b [start:end]</code> (reply to links or <code>.txt</code>, up to 100)\n\n<b>Options:</b> <code>-n name</code>, <code>-c 1..16</code>, <code>-au user</code>, <code>-ap pass</code>, <code>-h K: V|K2: V2</code>, <code>-doc</code>, <code>-med</code>, <code>-sp size</code>, <code>-ses</code>, <code>-ns pattern</code>, <code>-f</code>/<code>-fd</code>/<code>-fu</code>"
   },
   "ping": {
-    "start": "<i>🏓 Pinging...</i>",
-    "result": "<b>🏓 Pong</b>\n<code>{ms} ms</code>"
+    "start": "<i>Pinging...</i>",
+    "result": "<b>Pong</b>\n<code>{ms} ms</code>"
   },
   "id": {
     "user_line": "<b>User:</b> <code>{user_id}</code> ({first_name}{username})",
     "username_suffix": " (@{username})",
     "user_unknown": "<b>User:</b> unknown",
-    "body": "<b>🪪 Info</b>\n{user_line}\n<b>Chat:</b> <code>{chat_id}</code> ({chat_type})\n<b>Message:</b> <code>{message_id}</code>",
+    "body": "<b>Info</b>\n{user_line}\n<b>Chat:</b> <code>{chat_id}</code> ({chat_type})\n<b>Message:</b> <code>{message_id}</code>",
     "replied_line": "\n<b>Replied:</b> <code>{replied_id}</code>"
   },
   "echo": {
     "usage": "Usage: <code>/echo{suffix} &lt;text&gt;</code> or reply to a message."
   },
   "uptime": {
-    "body": "<b>⏱ Uptime:</b> <code>{uptime}</code>"
+    "body": "<b>Uptime:</b> <code>{uptime}</code>"
   },
   "clean": {
-    "done": "🧹 <b>Cleanup Complete</b>\n<b>Removed:</b> <code>{items}</code> item(s) ({size}){skipped}",
+    "done": "✓ <b>Cleanup Complete</b>\n<b>Removed:</b> <code>{items}</code> item(s) ({size}){skipped}",
     "skipped_line": "\n<b>Skipped active:</b> <code>{count}</code>",
-    "failed": "❌ Cleanup failed: <code>{error}</code>"
+    "failed": "✕ Cleanup failed: <code>{error}</code>"
   },
   "log": {
     "missing": "Log file not found: <code>{path}</code>",
     "empty": "Log file is empty: <code>{path}</code>",
-    "caption": "📄 Bot log: {path}",
-    "display_header": "<b>📄 Recent Logs</b> (<code>{path}</code>)\n<pre>{content}</pre>"
+    "caption": "Bot log: {path}",
+    "display_header": "<b>Recent Logs</b> (<code>{path}</code>)\n<pre>{content}</pre>"
   },
   "shell": {
     "usage": "Usage: <code>/shell{suffix} &lt;command&gt;</code>",
     "stdout_header": "<b>Stdout</b>\n<pre>{output}</pre>\n",
     "stderr_header": "<b>Stderr</b>\n<pre>{output}</pre>",
     "no_reply": "No output.",
-    "timeout": "⏱ Command timed out after <code>{secs}s</code>.",
+    "timeout": "▲ Command timed out after <code>{secs}s</code>.",
     "output_caption": "Shell output: {cmd}"
   },
   "clearlocals": {
-    "done": "🧹 Cleared <code>{count}</code> pending menu(s) in this chat."
+    "done": "✓ Cleared <code>{count}</code> pending menu(s) in this chat."
   },
   "stats": {
-    "body": "<b>📊 System Stats</b>\n\n<b>Version:</b> <code>{bot_version}</code>\n<b>Uptime:</b> <code>{uptime}</code> · <b>OS:</b> <code>{os_uptime}</code>\n<b>System:</b> <code>{os} ({arch})</code>\n\n<b>CPU</b> — <code>{cpu_pct}</code> ({cores} cores)\n{cpu_bar}\n\n<b>RAM</b> — <code>{ram_pct}</code>\n{ram_bar}\n<code>{mem_used}</code> used · <code>{mem_free}</code> free · <code>{mem_total}</code> total\n\n<b>SWAP</b> — <code>{swap_pct}</code>\n{swap_bar}\n<code>{swap_total}</code> total\n\n<b>DISK</b> — <code>{disk_pct}</code>\n{disk_bar}\n<code>{disk_used}</code> used · <code>{disk_free}</code> free · <code>{disk_total}</code> total\n\n<b>Network:</b> ↑ <code>{net_tx}</code> · ↓ <code>{net_rx}</code>",
+    "body": "<b>System Stats</b>\n\n<b>Version:</b> <code>{bot_version}</code>\n<b>Uptime:</b> <code>{uptime}</code> · <b>OS:</b> <code>{os_uptime}</code>\n<b>System:</b> <code>{os} ({arch})</code>\n\n<b>CPU</b> — <code>{cpu_pct}</code> ({cores} cores)\n{cpu_bar}\n\n<b>RAM</b> — <code>{ram_pct}</code>\n{ram_bar}\n<code>{mem_used}</code> used · <code>{mem_free}</code> free · <code>{mem_total}</code> total\n\n<b>SWAP</b> — <code>{swap_pct}</code>\n{swap_bar}\n<code>{swap_total}</code> total\n\n<b>DISK</b> — <code>{disk_pct}</code>\n{disk_bar}\n<code>{disk_used}</code> used · <code>{disk_free}</code> free · <code>{disk_total}</code> total\n\n<b>Network:</b> ↑ <code>{net_tx}</code> · ↓ <code>{net_rx}</code>",
     "unavailable": "N/A"
   },
   "speedtest": {
-    "initializing": "<i>⚡ Running speedtest...</i>",
-    "body": "<b>⚡ Speedtest</b>\n\n<b>↓ Download:</b> <code>{download}</code>\n<b>↑ Upload:</b> <code>{upload}</code>\n<b>Ping:</b> <code>{ping}</code>\n<b>Data:</b> ↑ <code>{data_sent}</code> · ↓ <code>{data_received}</code>\n\n<b>Server</b>\n<code>{server_name}</code> — {server_country} ({server_cc})\n<b>Sponsor:</b> {server_sponsor} · <b>Latency:</b> <code>{server_latency}</code>\n\n<b>Network</b>\n<b>ISP:</b> {client_isp} · <b>Country:</b> {client_country}\n<i>{time}</i>"
+    "initializing": "<i>↻ Running speedtest...</i>",
+    "body": "<b>Speedtest</b>\n\n<b>↓ Download:</b> <code>{download}</code>\n<b>↑ Upload:</b> <code>{upload}</code>\n<b>Ping:</b> <code>{ping}</code>\n<b>Data:</b> ↑ <code>{data_sent}</code> · ↓ <code>{data_received}</code>\n\n<b>Server</b>\n<code>{server_name}</code> — {server_country} ({server_cc})\n<b>Sponsor:</b> {server_sponsor} · <b>Latency:</b> <code>{server_latency}</code>\n\n<b>Network</b>\n<b>ISP:</b> {client_isp} · <b>Country:</b> {client_country}\n<i>{time}</i>"
   },
   "imdb": {
     "usage": "Usage: <code>/imdb{suffix} &lt;title&gt;</code>",
     "not_found": "No results found for: <code>{query}</code>",
-    "header": "<b>🎬 IMDb Results</b> — \"{query}\"\n",
+    "header": "<b>IMDb Results</b> — \"{query}\"\n",
     "item": "\n<b>{index}.</b> <a href=\"https://www.imdb.com/title/{id}/\">{title}</a> ({year})\n<b>Type:</b> <code>{kind}</code>{rank}\n{stars}<b>ID:</b> <code>{id}</code>\n",
     "rank_suffix": " · <b>Rank:</b> <code>#{rank}</code>",
     "stars_prefix": "<b>Cast:</b> {stars}\n",
@@ -172,24 +172,24 @@
   },
   "ytdl": {
     "usage": "Usage: <code>/ytdl{suffix} &lt;url&gt;</code>",
-    "choose_video": "<b>Select Video Quality</b>\n<code>{title}</code>\n<i>⏱ {timeout}</i>",
-    "choose_playlist": "<b>Select Playlist Quality</b>\n<code>{title}</code>\n<i>⏱ {timeout}</i>",
-    "choose_bitrate": "<b>Select Bitrate — {group}</b>\n<i>⏱ {timeout}</i>",
-    "choose_mp3": "<b>Select MP3{plural} Bitrate</b>\n<i>⏱ {timeout}</i>",
-    "choose_audio_format": "<b>Select Audio{plural} Format</b>\n<i>⏱ {timeout}</i>",
-    "choose_audio_quality": "<b>Select Audio{plural} Quality ({format})</b>\n<i>0 = best · 10 = smallest · ⏱ {timeout}</i>",
+    "choose_video": "<b>Select Video Quality</b>\n<code>{title}</code>\n<i>Timeout: {timeout}</i>",
+    "choose_playlist": "<b>Select Playlist Quality</b>\n<code>{title}</code>\n<i>Timeout: {timeout}</i>",
+    "choose_bitrate": "<b>Select Bitrate — {group}</b>\n<i>Timeout: {timeout}</i>",
+    "choose_mp3": "<b>Select MP3{plural} Bitrate</b>\n<i>Timeout: {timeout}</i>",
+    "choose_audio_format": "<b>Select Audio{plural} Format</b>\n<i>Timeout: {timeout}</i>",
+    "choose_audio_quality": "<b>Select Audio{plural} Quality ({format})</b>\n<i>0 = best · 10 = smallest · Timeout: {timeout}</i>",
     "single_variant_button": "{key} ({size})",
     "bitrate_button": "{tbr}K ({size})",
     "mp3_button": "{bitrate}K-mp3",
     "playlist_mp4_button": "{height}-mp4",
     "playlist_webm_button": "{height}-webm",
-    "timed_out": "⏱ Selection timed out.",
+    "timed_out": "▲ Selection timed out.",
     "cancelled": "Cancelled.",
     "stopped_by_user": "Stopped by user.",
     "playlist_empty": "No downloadable items found in this playlist.",
     "worker_exited": "Download failed unexpectedly. Please retry.",
     "upload_caption": "{title}\nSize: {size} · Format: {format}",
-    "done": "<b>✅ {title}</b>\n<b>Size:</b> {size} · <b>Format:</b> <code>{format}</code>\n<b>Time:</b> {total_time} <i>(DL: {dl_time} · UL: {ul_time})</i>",
+    "done": "<b>✓ {title}</b>\n<b>Size:</b> {size} · <b>Format:</b> <code>{format}</code>\n<b>Time:</b> {total_time} <i>(DL: {dl_time} · UL: {ul_time})</i>",
     "toast_expired": "Menu expired.",
     "toast_forbidden": "Not your menu.",
     "toast_cancelled": "Cancelled.",
@@ -200,7 +200,7 @@
     "toast_starting_best_audio": "Starting best audio..."
   },
   "status": {
-    "empty": "<b>✨ No Active Tasks</b>\n\nFilter yours with <code>/status{suffix} me</code>\n\n<b>CPU:</b> {cpu} · <b>FREE:</b> {free}\n<b>RAM:</b> {ram} · <b>UP:</b> {uptime}",
+    "empty": "<b>No Active Tasks</b>\n\nFilter yours with <code>/status{suffix} me</code>\n\n<b>CPU:</b> {cpu} · <b>FREE:</b> {free}\n<b>RAM:</b> {ram} · <b>UP:</b> {uptime}",
     "empty_filtered": "<b>No Active {filter} Tasks</b>\n\n",
     "bar_filled": "●",
     "bar_partials": "◔,◓,◒,◑,◐,◕,●",
@@ -212,23 +212,23 @@
     "item_gid": "<b>Mode:</b> {engine} · <b>ID:</b> <code>{gid}</code>\n\n",
     "page_info": "<b>Page:</b> {page}/{total_pages} · <b>Tasks:</b> {total_tasks} · <b>Step:</b> {step}\n",
     "footer": "<b>CPU:</b> {cpu} · <b>FREE:</b> {free}\n<b>RAM:</b> {ram} · <b>UP:</b> {uptime}",
-    "overview": "<b>📋 Task Overview</b>\n\n<b>DL:</b> {dl} · <b>UP:</b> {up} · <b>SD:</b> {sd} · <b>AR:</b> {ar}\n<b>EX:</b> {ex} · <b>SP:</b> {sp} · <b>QD:</b> {qd} · <b>QU:</b> {qu}\n<b>CL:</b> {cl} · <b>CK:</b> {ck} · <b>PA:</b> {pa} · <b>SV:</b> {sv}\n<b>CM:</b> {cm} · <b>FF:</b> {ff}\n\n<b>↓ DL:</b> {dl_speed}/s · <b>↑ UP:</b> {up_speed}/s · <b>SD:</b> {seed_speed}/s"
+    "overview": "<b>Task Overview</b>\n\n<b>DL:</b> {dl} · <b>UP:</b> {up} · <b>SD:</b> {sd} · <b>AR:</b> {ar}\n<b>EX:</b> {ex} · <b>SP:</b> {sp} · <b>QD:</b> {qd} · <b>QU:</b> {qu}\n<b>CL:</b> {cl} · <b>CK:</b> {ck} · <b>PA:</b> {pa} · <b>SV:</b> {sv}\n<b>CM:</b> {cm} · <b>FF:</b> {ff}\n\n<b>↓ DL:</b> {dl_speed}/s · <b>↑ UP:</b> {up_speed}/s · <b>SD:</b> {seed_speed}/s"
   },
   "force": {
-    "started_both": "⚡ Force-started: <code>{name}</code>",
-    "started_dl": "⚡ Download queue bypassed: <code>{name}</code>",
-    "started_up": "⚡ Upload queue bypassed: <code>{name}</code>",
+    "started_both": "» Force-started: <code>{name}</code>",
+    "started_dl": "» Download queue bypassed: <code>{name}</code>",
+    "started_up": "» Upload queue bypassed: <code>{name}</code>",
     "toast_started": "Force started!"
   },
   "auth": {
-    "added": "✅ Authorized: <code>{id}</code>",
+    "added": "✓ Authorized: <code>{id}</code>",
     "already": "Already authorized: <code>{id}</code>",
-    "removed": "🚫 Removed access: <code>{id}</code>",
+    "removed": "✕ Removed access: <code>{id}</code>",
     "from_env": "<code>{id}</code> is set in server config; remove it there.",
     "not_present": "Already unauthorized: <code>{id}</code>"
   },
   "sudo": {
-    "added": "🛡 Added admin: <code>{id}</code>",
+    "added": "✓ Added admin: <code>{id}</code>",
     "already": "Already an admin: <code>{id}</code>",
     "removed": "Removed admin: <code>{id}</code>",
     "from_env": "<code>{id}</code> is set in server config; remove it there.",
@@ -236,8 +236,8 @@
   },
   "restart": {
     "confirm": "Restart the bot now?",
-    "restarting": "<i>♻️ Restarting...</i>",
-    "success": "<b>✅ Restarted successfully.</b>",
+    "restarting": "<i>↻ Restarting...</i>",
+    "success": "<b>✓ Restarted successfully.</b>",
     "cancelled": "Restart cancelled."
   },
   "cancel": {
@@ -245,7 +245,7 @@
     "not_active": "This task is no longer active.",
     "usage": "Reply to a task command or send <code>/cancel{suffix} &lt;ID&gt;</code>.",
     "not_for_you": "Not your task.",
-    "cancelling": "✖ Cancelling: <code>{name}</code>",
+    "cancelling": "✕ Cancelling: <code>{name}</code>",
     "no_active_tasks": "No active tasks.",
     "choose_tasks": "Choose tasks to cancel:",
     "confirm_single": "Cancel this task?",

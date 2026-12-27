@@ -683,7 +683,7 @@ impl YtdlManager {
         if bot_max > 0 && self.status_ui.tasks.len().await >= bot_max {
             let _ = cmd_msg
                 .reply(html_message(&format!(
-                    "❌ Bot task limit reached (<code>{bot_max}</code> active tasks)."
+                    "✕ Bot task limit reached (<code>{bot_max}</code> active tasks)."
                 )))
                 .await;
             return;
@@ -694,7 +694,7 @@ impl YtdlManager {
         {
             let _ = cmd_msg
                 .reply(html_message(&format!(
-                    "❌ Your active task limit reached (<code>{user_max}</code>)."
+                    "✕ Your active task limit reached (<code>{user_max}</code>)."
                 )))
                 .await;
             return;
@@ -740,7 +740,7 @@ impl YtdlManager {
         let _disk_guard = match self.disk_tracker.try_reserve(free_now, peak, reserve) {
             Ok(g) => g,
             Err(err) => {
-                let text = format!("❌ {}", escape_html(&err));
+                let text = format!("✕ {}", escape_html(&err));
                 let _ = cmd_msg.reply(html_message(&text)).await;
                 return;
             }

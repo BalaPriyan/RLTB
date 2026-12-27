@@ -444,7 +444,7 @@ impl RssManager {
                     Err(err) => {
                         let _ = query
                             .answer()
-                            .reply(html_message(&format!("❌ {}", escape_html(&err))))
+                            .reply(html_message(&format!("✕ {}", escape_html(&err))))
                             .await;
                     }
                 }

@@ -1114,7 +1114,7 @@ impl SettingsStore {
                     .map_err(|e| e.to_string())?;
             }
             return Ok(format!(
-                "✅ Saved private file <code>{}</code>.",
+                "✓ Saved private file <code>{}</code>.",
                 escape_html(&safe_name)
             ));
         }
@@ -1131,7 +1131,7 @@ impl SettingsStore {
                 .map_err(|e| e.to_string())?;
         }
         Ok(format!(
-            "🗑 Removed private file <code>{}</code>.",
+            "✕ Removed private file <code>{}</code>.",
             escape_html(&safe_name)
         ))
     }
@@ -1352,7 +1352,7 @@ impl SettingsStore {
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            return Ok("✅ Custom thumbnail saved.".to_owned());
+            return Ok("✓ Custom thumbnail saved.".to_owned());
         }
         if message.text().trim() == "-" {
             let _ = tokio::fs::remove_file(&dest).await;
@@ -1361,7 +1361,7 @@ impl SettingsStore {
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            return Ok("🗑 Custom thumbnail cleared.".to_owned());
+            return Ok("✕ Custom thumbnail cleared.".to_owned());
         }
         Err("Send a photo/image or send - to clear your thumbnail.".to_owned())
     }
@@ -1498,7 +1498,7 @@ impl SettingsStore {
             _ => String::new(),
         };
         let err_line = error
-            .map(|e| format!("\n\n❌ {}", escape_html(e)))
+            .map(|e| format!("\n\n✕ {}", escape_html(e)))
             .unwrap_or_default();
         let text = format!(
             "<b>{key}</b>\n<b>Current:</b> <code>{display}</code>{extra_hint}{err_line}\n\n<i>Send a new value or </i><code>-</code><i> for default. (60s)</i>"
@@ -1534,7 +1534,7 @@ impl SettingsStore {
                 .join("\n")
         };
         let err_line = error
-            .map(|e| format!("\n\n❌ {}", escape_html(e)))
+            .map(|e| format!("\n\n✕ {}", escape_html(e)))
             .unwrap_or_default();
         let text = format!(
             "<b>Private Files</b>\n{list_text}{err_line}\n\n\
@@ -2054,7 +2054,7 @@ impl SettingsStore {
                 Err(err) => {
                     let _ = message
                         .reply(html_message(&format!(
-                            "❌ Could not load users: <code>{}</code>",
+                            "✕ Could not load users: <code>{}</code>",
                             escape_html(&redact_error(&err, &self.secrets))
                         )))
                         .await;

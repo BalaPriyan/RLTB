@@ -566,7 +566,7 @@ pub async fn handle_shell(
     if !enable_shell {
         let _ = message
             .reply(html_message(
-                "⚠️ <code>/shell</code> is disabled (set <code>ENABLE_SHELL=true</code> to enable).",
+                "▲ <code>/shell</code> is disabled (set <code>ENABLE_SHELL=true</code> to enable).",
             ))
             .await;
         return;
