@@ -74,7 +74,7 @@ pub fn create_download_http_client() -> Result<reqwest::Client, BotError> {
         .connect_timeout(Duration::from_secs(30))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(60))
-        .pool_max_idle_per_host(32)
+        .pool_max_idle_per_host(64)
         .pool_idle_timeout(Duration::from_secs(90))
         .dns_resolver(Arc::new(SsrfDnsResolver::new(allow_private)))
         .redirect(ssrf_redirect_policy(15, allow_private))

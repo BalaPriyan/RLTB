@@ -9,8 +9,8 @@ pub const DEFAULT_CONNECTIONS: usize = 8;
 pub const MAX_CONNECTIONS: usize = 16;
 
 /// Default global concurrent Range-worker socket budget across ALL active downloads.
-/// Prevents 10-12 simultaneous large downloads from exhausting FDs or starving the bot loop.
-pub const DEFAULT_GLOBAL_MAX_CONNECTIONS: usize = 64;
+/// Prevents simultaneous large downloads from exhausting FDs or starving the bot loop.
+pub const DEFAULT_GLOBAL_MAX_CONNECTIONS: usize = 128;
 
 /// Minimum file size (2 MiB) required before splitting into multipart Range chunks.
 pub const DEFAULT_MULTIPART_THRESHOLD: u64 = 2 * 1024 * 1024;
@@ -80,15 +80,16 @@ impl HttpDownloadConfig {
     }
 
     /// Choose an adaptive connection count based on file size and `self.connections`,
-    /// avoiding pointless socket overhead on small files while scaling up for 10-30 GB+ files.
+    /// avoiding pointless socket overhead on tiny files while ramping up aggressively
+    /// to saturate high-bandwidth links.
     #[must_use]
     pub fn adaptive_connections(&self, total_size: u64) -> usize {
         let cap = self.effective_connections();
         if total_size < self.multipart_threshold || cap <= 1 {
             1
-        } else if total_size < 32 * 1024 * 1024 {
+        } else if total_size < 16 * 1024 * 1024 {
             cap.min(4)
-        } else if total_size < 256 * 1024 * 1024 {
+        } else if total_size < 64 * 1024 * 1024 {
             cap.min(8)
         } else {
             cap

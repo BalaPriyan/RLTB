@@ -11,7 +11,7 @@ use std::future::Future;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mltb_core::BotError;
@@ -24,15 +24,15 @@ use tracing::{debug, info, warn};
 
 use crate::common::validate_media_url;
 use crate::http::checkpoint::{
-    CheckpointMeta, Segment, checkpoint_path, load_checkpoint, plan_segments, save_checkpoint,
-    staging_path,
+    CheckpointMeta, Segment, checkpoint_path, load_checkpoint, plan_dynamic_segments,
+    save_checkpoint, staging_path,
 };
 use crate::http::config::{DEFAULT_GLOBAL_MAX_CONNECTIONS, HttpDownloadConfig};
 use crate::http::probe::{ProbeResult, apply_headers, probe_url};
 use crate::http::retry::{backoff_delay, is_retryable_status, parse_retry_after_secs};
 
-const MULTIPART_BUF_BYTES: usize = 256 * 1024;
-const SINGLE_BUF_BYTES: usize = 1024 * 1024;
+const MULTIPART_BUF_BYTES: usize = 1024 * 1024;
+const SINGLE_BUF_BYTES: usize = 4 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -248,7 +248,8 @@ impl HttpDownloader {
         F: Fn(HttpProgress) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let segments = plan_segments(total_size, connections);
+        let segments = Arc::new(plan_dynamic_segments(total_size, connections));
+        let worker_count = connections.min(segments.len()).max(1);
         let meta_file = checkpoint_path(target);
         let stage_file = staging_path(target);
 
@@ -264,7 +265,7 @@ impl HttpDownloader {
             let clamped: Vec<u64> = prev
                 .completed
                 .into_iter()
-                .zip(&segments)
+                .zip(segments.iter())
                 .map(|(done, seg)| done.min(seg.len()))
                 .collect();
             let any = clamped.iter().any(|&b| b > 0);
@@ -326,7 +327,7 @@ impl HttpDownloader {
         let downloaded_total = Arc::new(AtomicU64::new(initial_done));
         let done_flag = Arc::new(AtomicBool::new(false));
         let per_worker_bps = cfg.bandwidth_limit_bps.map(|total_bps| {
-            (total_bps / u64::try_from(segments.len()).unwrap_or(1).max(1)).max(1024)
+            (total_bps / u64::try_from(worker_count).unwrap_or(1).max(1)).max(1024)
         });
 
         // Dedicated reporter handles both /status updates (500ms) and checkpoint flushes (5s).
@@ -383,8 +384,9 @@ impl HttpDownloader {
             }
         });
 
+        let next_seg = Arc::new(AtomicUsize::new(0));
         let mut join_set = JoinSet::new();
-        for seg in segments.iter().copied() {
+        for _ in 0..worker_count {
             let client = self.client.clone();
             let permits = Arc::clone(&self.global_permits);
             let url = probe.final_url.clone();
@@ -393,22 +395,37 @@ impl HttpDownloader {
             let worker_cancel = Arc::clone(&cancelled);
             let counter = Arc::clone(&downloaded_total);
             let counters_ref = Arc::clone(&seg_counters);
+            let segs_ref = Arc::clone(&segments);
+            let cursor = Arc::clone(&next_seg);
             join_set.spawn(async move {
                 let _permit = race_cancel(&worker_cancel, permits.acquire_owned())
                     .await?
                     .map_err(|_| BotError::Download("global socket pool closed".into()))?;
-                download_segment_positioned(
-                    &client,
-                    &url,
-                    seg,
-                    &stage,
-                    &worker_cfg,
-                    per_worker_bps,
-                    &worker_cancel,
-                    &counter,
-                    &counters_ref[seg.index],
-                )
-                .await
+                let raw_file = tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&stage)
+                    .await
+                    .map_err(|e| BotError::Download(format!("cannot open staging file: {e}")))?;
+                let mut file = BufWriter::with_capacity(MULTIPART_BUF_BYTES, raw_file);
+                loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&seg) = segs_ref.get(idx) else {
+                        break;
+                    };
+                    download_segment_positioned(
+                        &client,
+                        &url,
+                        seg,
+                        &mut file,
+                        &worker_cfg,
+                        per_worker_bps,
+                        &worker_cancel,
+                        &counter,
+                        &counters_ref[seg.index],
+                    )
+                    .await?;
+                }
+                Ok::<(), BotError>(())
             });
         }
 
@@ -683,7 +700,7 @@ async fn download_segment_positioned(
     client: &Client,
     url: &str,
     seg: Segment,
-    stage: &Path,
+    file: &mut BufWriter<tokio::fs::File>,
     cfg: &HttpDownloadConfig,
     bps_limit: Option<u64>,
     cancelled: &Arc<AtomicBool>,
@@ -740,16 +757,9 @@ async fn download_segment_positioned(
             )));
         }
 
-        let mut raw_file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(stage)
-            .await
-            .map_err(|e| BotError::Download(format!("cannot open staging file: {e}")))?;
-        raw_file
-            .seek(SeekFrom::Start(range_start))
+        file.seek(SeekFrom::Start(range_start))
             .await
             .map_err(|e| BotError::Download(format!("seek failed: {e}")))?;
-        let mut file = BufWriter::with_capacity(MULTIPART_BUF_BYTES, raw_file);
 
         let mut resp = resp;
         let mut seg_err: Option<BotError> = None;
@@ -797,7 +807,6 @@ async fn download_segment_positioned(
         file.flush()
             .await
             .map_err(|e| BotError::Download(format!("segment flush failed: {e}")))?;
-        drop(file);
 
         if existing == seg.len() {
             return Ok(());
@@ -1013,7 +1022,7 @@ mod tests {
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let target = dir.join("sample.bin");
         let stage = staging_path(&target);
-        let segs = plan_segments(payload.len() as u64, 4);
+        let segs = crate::http::checkpoint::plan_segments(payload.len() as u64, 4);
 
         // Pre-size staging file and write first half of segment 0.
         let mut buf = vec![0u8; payload.len()];

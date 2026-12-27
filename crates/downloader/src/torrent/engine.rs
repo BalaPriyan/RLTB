@@ -4,14 +4,19 @@
 //! share one DHT swarm, one port pool, and bounded peer connections instead of
 //! spawning a separate swarm per task.
 
+use std::collections::HashSet;
 use std::future::Future;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use librqbit::api::TorrentIdOrHash;
-use librqbit::{AddTorrent, AddTorrentOptions, AddTorrentResponse, Session};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerMode,
+    ListenerOptions, PeerConnectionOptions, Session, SessionOptions,
+};
 use mltb_core::BotError;
 use tokio::sync::OnceCell;
 use tracing::{info, warn};
@@ -29,6 +34,58 @@ pub const DEFAULT_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Maximum size for `.torrent` files fetched from HTTP(S) URLs (20 MiB).
 pub const MAX_TORRENT_BYTES: usize = 20 * 1024 * 1024;
+
+/// Maximum peer connections per torrent (raised from `librqbit`'s default `128`).
+const TORRENT_PEER_LIMIT: usize = 200;
+
+/// Maximum concurrent torrent/magnet metadata initializations (raised from default `3`).
+const TORRENT_CONCURRENT_INIT_LIMIT: usize = 8;
+
+/// Maximum in-flight 16 KiB block requests per peer (`512` = 8 MiB window, up from default `128`).
+const TORRENT_MAX_REQUEST_WINDOW: usize = 512;
+
+/// Well-known public trackers automatically merged into torrents and magnets
+/// so sparse magnet links resolve metadata and find seeders faster than DHT alone.
+const DEFAULT_PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://tracker.openbittorrent.com:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "udp://tracker.moeking.me:6969/announce",
+    "https://tracker.tamersunion.org:443/announce",
+];
+
+fn build_default_trackers() -> HashSet<reqwest::Url> {
+    DEFAULT_PUBLIC_TRACKERS
+        .iter()
+        .filter_map(|u| reqwest::Url::parse(u).ok())
+        .collect()
+}
+
+fn build_tuned_session_options(listen: Option<ListenerOptions>, ipv4_only: bool) -> SessionOptions {
+    SessionOptions {
+        listen,
+        ipv4_only,
+        connect: Some(ConnectionOptions {
+            enable_tcp: true,
+            proxy_url: None,
+            peer_opts: Some(PeerConnectionOptions {
+                connect_timeout: Some(Duration::from_secs(10)),
+                read_write_timeout: Some(Duration::from_secs(20)),
+                keep_alive_interval: Some(Duration::from_secs(60)),
+                max_request_window: Some(TORRENT_MAX_REQUEST_WINDOW),
+            }),
+        }),
+        concurrent_init_limit: Some(TORRENT_CONCURRENT_INIT_LIMIT),
+        peer_limit: Some(TORRENT_PEER_LIMIT),
+        disable_local_service_discovery: true,
+        trackers: build_default_trackers(),
+        ..SessionOptions::default()
+    }
+}
 
 /// Configurable timeouts for BitTorrent metadata resolution and stall detection.
 ///
@@ -324,9 +381,71 @@ impl TorrentEngine {
                 tokio::fs::create_dir_all(&dir).await.map_err(|e| {
                     BotError::Download(format!("cannot create torrent session dir: {e}"))
                 })?;
-                Session::new(dir).await.map_err(|e| {
-                    BotError::Download(format!("failed to start shared torrent session: {e}"))
-                })
+
+                // Try dual-stack TCP+uTP first so peers can connect inward, then gracefully
+                // fall back for IPv4-only or UDP-restricted container environments.
+                let attempts: [(Option<ListenerOptions>, bool, &str); 4] = [
+                    (
+                        Some(ListenerOptions {
+                            mode: ListenerMode::TcpAndUtp,
+                            listen_addr: (Ipv6Addr::UNSPECIFIED, 0).into(),
+                            enable_upnp_port_forwarding: false,
+                            ipv4_only: false,
+                            ..ListenerOptions::default()
+                        }),
+                        false,
+                        "dual-stack TCP+uTP",
+                    ),
+                    (
+                        Some(ListenerOptions {
+                            mode: ListenerMode::TcpAndUtp,
+                            listen_addr: (Ipv4Addr::UNSPECIFIED, 0).into(),
+                            enable_upnp_port_forwarding: false,
+                            ipv4_only: true,
+                            ..ListenerOptions::default()
+                        }),
+                        true,
+                        "IPv4 TCP+uTP",
+                    ),
+                    (
+                        Some(ListenerOptions {
+                            mode: ListenerMode::TcpOnly,
+                            listen_addr: (Ipv4Addr::UNSPECIFIED, 0).into(),
+                            enable_upnp_port_forwarding: false,
+                            ipv4_only: true,
+                            ..ListenerOptions::default()
+                        }),
+                        true,
+                        "IPv4 TCP",
+                    ),
+                    (None, false, "outbound-only"),
+                ];
+
+                let mut last_err = None;
+                for (listen, ipv4_only, label) in attempts {
+                    let opts = build_tuned_session_options(listen, ipv4_only);
+                    match Session::new_with_opts(dir.clone(), opts).await {
+                        Ok(session) => {
+                            info!(
+                                listener = label,
+                                peer_limit = TORRENT_PEER_LIMIT,
+                                init_limit = TORRENT_CONCURRENT_INIT_LIMIT,
+                                request_window = TORRENT_MAX_REQUEST_WINDOW,
+                                trackers = DEFAULT_PUBLIC_TRACKERS.len(),
+                                "started tuned shared torrent session"
+                            );
+                            return Ok(session);
+                        }
+                        Err(err) => {
+                            warn!(listener = label, error = %err, "torrent listener bind failed; trying fallback");
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                Err(BotError::Download(format!(
+                    "failed to start shared torrent session: {}",
+                    last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string())
+                )))
             })
             .await
             .cloned()
@@ -592,6 +711,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.len(), 2048);
+    }
+
+    #[test]
+    fn tuned_session_options_sets_high_throughput_defaults() {
+        let opts = build_tuned_session_options(None, false);
+        assert_eq!(opts.peer_limit, Some(TORRENT_PEER_LIMIT));
+        assert_eq!(
+            opts.concurrent_init_limit,
+            Some(TORRENT_CONCURRENT_INIT_LIMIT)
+        );
+        assert!(opts.disable_local_service_discovery);
+        assert_eq!(opts.trackers.len(), DEFAULT_PUBLIC_TRACKERS.len());
+        let peer_opts = opts.connect.unwrap().peer_opts.unwrap();
+        assert_eq!(
+            peer_opts.max_request_window,
+            Some(TORRENT_MAX_REQUEST_WINDOW)
+        );
     }
 
     #[tokio::test]

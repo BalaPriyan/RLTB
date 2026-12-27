@@ -57,6 +57,27 @@ pub fn plan_segments(total_size: u64, connections: usize) -> Vec<Segment> {
     segments
 }
 
+/// Target size per dynamic work-stealing HTTP range chunk (`16 MiB`).
+pub const DYNAMIC_CHUNK_TARGET_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum number of dynamic segments planned for a single multipart download.
+pub const MAX_DYNAMIC_SEGMENTS: usize = 128;
+
+/// Partition `total_size` bytes into `connections..=MAX_DYNAMIC_SEGMENTS` contiguous segments
+/// targeting `DYNAMIC_CHUNK_TARGET_BYTES` each so fast workers steal work from slow ones
+/// instead of stalling on a congested tail segment.
+#[must_use]
+pub fn plan_dynamic_segments(total_size: u64, connections: usize) -> Vec<Segment> {
+    if total_size == 0 {
+        return Vec::new();
+    }
+    let min_segs = connections.max(1);
+    let target_segs = usize::try_from(total_size.div_ceil(DYNAMIC_CHUNK_TARGET_BYTES))
+        .unwrap_or(MAX_DYNAMIC_SEGMENTS);
+    let count = target_segs.max(min_segs).min(MAX_DYNAMIC_SEGMENTS);
+    plan_segments(total_size, count)
+}
+
 /// Path to the JSON resume checkpoint for `target`.
 #[must_use]
 pub fn checkpoint_path(target: &Path) -> PathBuf {
@@ -184,6 +205,25 @@ mod tests {
         assert_eq!((segs[2].start, segs[2].end, segs[2].len()), (7, 9, 3));
         let total: u64 = segs.iter().map(Segment::len).sum();
         assert_eq!(total, 10);
+    }
+
+    #[test]
+    fn plans_dynamic_segments_with_work_stealing_bounds() {
+        // Small file keeps exact worker count (zero extra round-trips).
+        let small = plan_dynamic_segments(100_000, 4);
+        assert_eq!(small.len(), 4);
+        assert_eq!(small.iter().map(Segment::len).sum::<u64>(), 100_000);
+
+        // Large file splits into ~16 MiB chunks capped at MAX_DYNAMIC_SEGMENTS.
+        let large_size = 512 * 1024 * 1024u64;
+        let large = plan_dynamic_segments(large_size, 8);
+        assert_eq!(large.len(), 32);
+        assert_eq!(large.iter().map(Segment::len).sum::<u64>(), large_size);
+
+        let huge_size = 10 * 1024 * 1024 * 1024u64;
+        let huge = plan_dynamic_segments(huge_size, 8);
+        assert_eq!(huge.len(), MAX_DYNAMIC_SEGMENTS);
+        assert_eq!(huge.iter().map(Segment::len).sum::<u64>(), huge_size);
     }
 
     #[test]
