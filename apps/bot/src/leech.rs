@@ -42,8 +42,8 @@ use crate::status_ui::StatusUi;
 use crate::transfer_opts::{
     DiskTracker, QueueLimits, RESERVE_UNKNOWN_TASK_BYTES, apply_name_substitute, apply_prefix,
     check_upload_capability, completion_markup, dm_start_markup, ensure_dm_started,
-    is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption, resolve_upload_targets,
-    split_file_if_needed_with_progress,
+    is_extension_allowed, peak_disk_bytes_for_files, plan_virtual_splits, render_leech_caption,
+    resolve_upload_targets, split_file_if_needed_with_progress,
 };
 use crate::upload_runner::{
     PreparedUploadItem, UploadRunOutcome, execute_hybrid_upload, resolve_dump_peers,
@@ -1141,6 +1141,7 @@ impl LeechManager {
                                         name_flag.store(true, Ordering::Relaxed);
                                         tasks.set_name(task_id, resolved_name).await;
                                     }
+                                    tasks.set_peers(task_id, p.peers_live, p.seeders_live).await;
                                     tasks
                                         .update_progress(
                                             task_id,
@@ -1402,8 +1403,51 @@ impl LeechManager {
             return;
         }
 
-        let mut upload_queue: Vec<(PathBuf, bool)> = Vec::new();
+        struct QueuedPart {
+            path: PathBuf,
+            offset: u64,
+            len: u64,
+            file_name: String,
+            was_split: bool,
+            virtual_slice: bool,
+        }
+        let mut upload_queue: Vec<QueuedPart> = Vec::new();
         for fpath in &allowed_files {
+            if !effective.media_group {
+                match plan_virtual_splits(
+                    fpath,
+                    effective.leech_split_size,
+                    effective.equal_splits,
+                    effective.split_ext_suffix,
+                    has_user_session,
+                )
+                .await
+                {
+                    Ok(vparts) => {
+                        upload_queue.extend(vparts.into_iter().map(|p| QueuedPart {
+                            path: p.path,
+                            offset: p.offset,
+                            len: p.len,
+                            file_name: p.file_name,
+                            was_split: p.was_split,
+                            virtual_slice: p.was_split,
+                        }));
+                        continue;
+                    }
+                    Err(err) => {
+                        self.finish_error(
+                            &message,
+                            task_id,
+                            cmd_mid,
+                            chat_id,
+                            &out_dir,
+                            &err.to_string(),
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
             let needs_split = tokio::fs::metadata(fpath)
                 .await
                 .is_ok_and(|m| m.len() > effective.leech_split_size);
@@ -1447,7 +1491,21 @@ impl LeechManager {
             {
                 Ok(parts) => {
                     let was_split = parts.len() > 1;
-                    upload_queue.extend(parts.into_iter().map(|p| (p, was_split)));
+                    for p in parts {
+                        let len = tokio::fs::metadata(&p).await.map(|m| m.len()).unwrap_or(0);
+                        let file_name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "download.bin".to_owned());
+                        upload_queue.push(QueuedPart {
+                            path: p,
+                            offset: 0,
+                            len,
+                            file_name,
+                            was_split,
+                            virtual_slice: false,
+                        });
+                    }
                 }
                 Err(err) => {
                     self.finish_error(
@@ -1523,6 +1581,7 @@ impl LeechManager {
             }
         };
 
+        self.status_ui.tasks.set_peers(task_id, None, None).await;
         self.status_ui
             .tasks
             .set_name(task_id, display_root_name.clone())
@@ -1534,19 +1593,12 @@ impl LeechManager {
 
         let total_parts = upload_queue.len();
         let mut prepared_items = Vec::with_capacity(total_parts);
-        for (idx, (part_path, was_split)) in upload_queue.iter().enumerate() {
-            let part_base = part_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "download.bin".to_owned());
+        for (idx, qpart) in upload_queue.iter().enumerate() {
             let final_name = apply_prefix(
-                &apply_name_substitute(&part_base, &effective.name_substitute),
+                &apply_name_substitute(&qpart.file_name, &effective.name_substitute),
                 &effective.leech_filename_prefix,
             );
-            let part_size = tokio::fs::metadata(part_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let part_size = qpart.len;
             let caption = render_leech_caption(
                 &effective.leech_caption,
                 &final_name,
@@ -1555,8 +1607,10 @@ impl LeechManager {
                 total_parts,
             );
             prepared_items.push(PreparedUploadItem {
-                path: part_path.clone(),
-                was_split: *was_split,
+                path: qpart.path.clone(),
+                slice_offset: qpart.offset,
+                slice_len: qpart.virtual_slice.then_some(qpart.len),
+                was_split: qpart.was_split,
                 caption,
                 file_name: final_name,
                 size_bytes: part_size,

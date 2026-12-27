@@ -101,6 +101,14 @@ impl TaskManager {
         }
     }
 
+    /// Update live peer/seeder counts shown on `/status` for swarm downloads.
+    pub async fn set_peers(&self, id: u64, peers_live: Option<u32>, seeders_live: Option<u32>) {
+        if let Some(task) = self.tasks.write().await.get_mut(&id) {
+            task.peers_live = peers_live;
+            task.seeders_live = seeders_live;
+        }
+    }
+
     /// Update the active engine/tool label displayed in `/status`.
     pub async fn set_tool(&self, id: u64, tool: &'static str) {
         if let Some(task) = self.tasks.write().await.get_mut(&id) {

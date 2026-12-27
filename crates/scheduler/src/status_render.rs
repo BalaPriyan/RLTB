@@ -231,10 +231,17 @@ pub fn render_status_page(
             } else {
                 text.push_str(&tpl.render("status.item_simple", &[("total", &total)]));
             }
-            let safe_engine = escape_html(task.tool);
+            let engine_display = if task.status == TaskStatus::Download
+                && let Some(peers) = task.peers_live
+            {
+                let seeders = task.seeders_live.unwrap_or(0);
+                format!("{} ({seeders}S · {peers}P)", escape_html(task.tool))
+            } else {
+                escape_html(task.tool)
+            };
             text.push_str(&tpl.render(
                 "status.item_gid",
-                &[("engine", &safe_engine), ("gid", &task.gid)],
+                &[("engine", &engine_display), ("gid", &task.gid)],
             ));
             visible_gids.push((task.gid.clone(), format!("{idx}. {}", task.status.code())));
         }
@@ -441,5 +448,20 @@ mod tests {
         let page = render_status_page(&[], 1, 1, "<b>XSS</b>", 4, 10, footer).unwrap();
         assert!(!page.text.contains("<b>XSS</b>"));
         assert!(page.text.contains("&lt;b&gt;XSS&lt;/b&gt;"));
+    }
+
+    #[test]
+    fn renders_peer_counts_only_for_active_swarm_downloads() {
+        let footer = StatusFooter::unavailable();
+        let mut t = mk(1);
+        t.tool = "Swarm";
+        t.peers_live = Some(42);
+        t.seeders_live = Some(15);
+        let dl_page = render_status_page(&[t.clone()], 1, 1, "All", 4, 10, footer).unwrap();
+        assert!(dl_page.text.contains("<b>Mode:</b> Swarm (15S · 42P)"));
+
+        t.status = TaskStatus::Upload;
+        let up_page = render_status_page(&[t], 1, 1, "All", 4, 10, footer).unwrap();
+        assert!(!up_page.text.contains("15S · 42P"));
     }
 }

@@ -34,8 +34,8 @@ use crate::settings_store::SettingsStore;
 use crate::transfer_opts::{
     DiskTracker, QueueLimits, RESERVE_UNKNOWN_TASK_BYTES, apply_name_substitute, apply_prefix,
     check_upload_capability, completion_markup, dm_start_markup, ensure_dm_started,
-    is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption, resolve_upload_targets,
-    split_file_if_needed_with_progress,
+    is_extension_allowed, peak_disk_bytes_for_files, plan_virtual_splits, render_leech_caption,
+    resolve_upload_targets, split_file_if_needed_with_progress,
 };
 use crate::upload_runner::{
     PreparedUploadItem, UploadRunOutcome, execute_hybrid_upload, resolve_dump_peers,
@@ -992,44 +992,102 @@ impl YtdlManager {
             self.status_ui.tasks.set_tool(task_id, "Split").await;
             self.status_ui.update_status(chat_id, true).await;
         }
-        let sp_tasks = Arc::clone(&self.status_ui.tasks);
-        let sp_ui = Arc::clone(&self.status_ui);
-        let sp_start = Instant::now();
-        let parts = match split_file_if_needed_with_progress(
-            &downloaded.path,
-            &out_dir,
-            effective_settings.leech_split_size,
-            effective_settings.equal_splits,
-            effective_settings.split_ext_suffix,
-            has_user_session,
-            &cancelled,
-            move |done, total| {
-                let tasks = Arc::clone(&sp_tasks);
-                let ui = Arc::clone(&sp_ui);
-                async move {
-                    let speed = done as f64 / sp_start.elapsed().as_secs_f64().max(0.001);
-                    let eta = if speed > 1.0 && total > done {
-                        Some((total - done) as f64 / speed)
-                    } else {
-                        None
-                    };
-                    tasks
-                        .update_progress(task_id, done, Some(total), speed, eta)
+        struct YtdlPart {
+            path: PathBuf,
+            offset: u64,
+            len: u64,
+            file_name: String,
+            was_split: bool,
+            virtual_slice: bool,
+        }
+        let parts: Vec<YtdlPart> = if !effective_settings.media_group {
+            match plan_virtual_splits(
+                &downloaded.path,
+                effective_settings.leech_split_size,
+                effective_settings.equal_splits,
+                effective_settings.split_ext_suffix,
+                has_user_session,
+            )
+            .await
+            {
+                Ok(vparts) => vparts
+                    .into_iter()
+                    .map(|p| YtdlPart {
+                        path: p.path,
+                        offset: p.offset,
+                        len: p.len,
+                        file_name: p.file_name,
+                        was_split: p.was_split,
+                        virtual_slice: p.was_split,
+                    })
+                    .collect(),
+                Err(err) => {
+                    self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
                         .await;
-                    ui.update_status(chat_id, false).await;
+                    return;
                 }
-            },
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(err) => {
-                self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
-                    .await;
-                return;
+            }
+        } else {
+            let sp_tasks = Arc::clone(&self.status_ui.tasks);
+            let sp_ui = Arc::clone(&self.status_ui);
+            let sp_start = Instant::now();
+            match split_file_if_needed_with_progress(
+                &downloaded.path,
+                &out_dir,
+                effective_settings.leech_split_size,
+                effective_settings.equal_splits,
+                effective_settings.split_ext_suffix,
+                has_user_session,
+                &cancelled,
+                move |done, total| {
+                    let tasks = Arc::clone(&sp_tasks);
+                    let ui = Arc::clone(&sp_ui);
+                    async move {
+                        let speed = done as f64 / sp_start.elapsed().as_secs_f64().max(0.001);
+                        let eta = if speed > 1.0 && total > done {
+                            Some((total - done) as f64 / speed)
+                        } else {
+                            None
+                        };
+                        tasks
+                            .update_progress(task_id, done, Some(total), speed, eta)
+                            .await;
+                        ui.update_status(chat_id, false).await;
+                    }
+                },
+            )
+            .await
+            {
+                Ok(raw_parts) => {
+                    let was_split = raw_parts.len() > 1;
+                    let mut out = Vec::with_capacity(raw_parts.len());
+                    for p in raw_parts {
+                        let len = tokio::fs::metadata(&p)
+                            .await
+                            .map(|m| m.len())
+                            .unwrap_or(downloaded.file_size);
+                        let file_name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "media.bin".to_owned());
+                        out.push(YtdlPart {
+                            path: p,
+                            offset: 0,
+                            len,
+                            file_name,
+                            was_split,
+                            virtual_slice: false,
+                        });
+                    }
+                    out
+                }
+                Err(err) => {
+                    self.finish_error(&cmd_msg, task_id, mid, chat_id, &out_dir, &err.to_string())
+                        .await;
+                    return;
+                }
             }
         };
-        let was_split = parts.len() > 1;
 
         let dm_peer = match session.owner_user_id {
             Some(uid) => match self.settings_store.dm_peer(uid).await {
@@ -1129,19 +1187,12 @@ impl YtdlManager {
 
         let total_parts = parts.len();
         let mut prepared_items = Vec::with_capacity(total_parts);
-        for (idx, part_path) in parts.iter().enumerate() {
-            let part_base = part_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "media.bin".to_owned());
+        for (idx, qpart) in parts.iter().enumerate() {
             let final_name = apply_prefix(
-                &apply_name_substitute(&part_base, &effective_settings.name_substitute),
+                &apply_name_substitute(&qpart.file_name, &effective_settings.name_substitute),
                 &effective_settings.leech_filename_prefix,
             );
-            let part_size = tokio::fs::metadata(part_path)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(downloaded.file_size);
+            let part_size = qpart.len;
             let size_str = format_bytes(part_size);
             let part_label = if total_parts > 1 {
                 format!("{display_title} ({}/{total_parts})", idx + 1)
@@ -1167,8 +1218,10 @@ impl YtdlManager {
                 )
             };
             prepared_items.push(PreparedUploadItem {
-                path: part_path.clone(),
-                was_split,
+                path: qpart.path.clone(),
+                slice_offset: qpart.offset,
+                slice_len: qpart.virtual_slice.then_some(qpart.len),
+                was_split: qpart.was_split,
                 caption,
                 file_name: final_name,
                 size_bytes: part_size,

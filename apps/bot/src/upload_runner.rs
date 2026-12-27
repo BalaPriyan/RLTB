@@ -71,6 +71,8 @@ pub(crate) async fn resolve_dump_peers(
 /// One prepared file/chunk item ready for hybrid single or album upload.
 pub(crate) struct PreparedUploadItem {
     pub path: PathBuf,
+    pub slice_offset: u64,
+    pub slice_len: Option<u64>,
     pub was_split: bool,
     pub caption: String,
     pub file_name: String,
@@ -310,6 +312,8 @@ pub(crate) async fn execute_hybrid_upload(
             file_name: Some(item.file_name.clone()),
             max_file_bytes: Some(dump.active_max_file_bytes),
             thumbnail_path: effective.thumbnail_path.clone(),
+            slice_offset: item.slice_offset,
+            slice_len: item.slice_len,
         };
         match upload_file_hybrid_with_id(
             &hybrid_ctx,
@@ -393,7 +397,11 @@ async fn apply_part_send_success(
         outcome.first_dump_msg_id = msg_id;
     }
     outcome.uploaded_bytes = outcome.uploaded_bytes.saturating_add(uploaded_bytes);
-    let _ = tokio::fs::remove_file(&item.path).await;
+    // Do not unlink a shared source file while sibling virtual-split parts may still be reading it;
+    // the caller removes the entire task output directory after all parts complete.
+    if item.slice_len.is_none() || !item.was_split {
+        let _ = tokio::fs::remove_file(&item.path).await;
+    }
     if has_dump_target && let Some(Err(err)) = copy_results.first() {
         let clean = redact_error(err, secrets);
         if is_dm_unreachable_error(&clean) {
@@ -514,6 +522,8 @@ async fn run_pipelined_split_parts(
             file_name: Some(item.file_name.clone()),
             max_file_bytes: Some(dump.active_max_file_bytes),
             thumbnail_path: effective.thumbnail_path.clone(),
+            slice_offset: item.slice_offset,
+            slice_len: item.slice_len,
         };
         let counter = Arc::clone(&part_counters[idx]);
         let cancel_flag = Arc::clone(&cancelled);

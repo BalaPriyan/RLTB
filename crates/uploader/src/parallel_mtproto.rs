@@ -174,15 +174,17 @@ impl PersistentUploadSockets {
     }
 }
 
-/// Read exact `[index * 512 KiB .. +len]` bytes from `path` only when a rare chunk retry happens.
+/// Read exact `[base_offset + index * 512 KiB .. +len]` bytes from `path` only when a rare chunk retry happens.
 async fn read_part_from_disk(
     path: &Path,
+    base_offset: u64,
     part_index: i32,
     len: usize,
 ) -> Result<Vec<u8>, BotError> {
-    let offset = u64::try_from(part_index)
+    let part_off = u64::try_from(part_index)
         .unwrap_or(0)
         .saturating_mul(u64::try_from(MAX_CHUNK_SIZE).unwrap_or(524_288));
+    let offset = base_offset.saturating_add(part_off);
     let mut file = File::open(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot reopen file for part retry: {e}")))?;
@@ -208,14 +210,41 @@ pub async fn upload_big_file_parallel(
     cancelled: &Arc<AtomicBool>,
     secrets: &[String],
 ) -> Result<Uploaded, BotError> {
+    upload_big_file_slice_parallel(
+        pool_cfg,
+        path,
+        0,
+        total_bytes,
+        file_name,
+        counter,
+        cancelled,
+        secrets,
+    )
+    .await
+}
+
+/// Upload a byte slice `[base_offset .. base_offset + slice_len]` of `path` across parallel
+/// MTProto connections without creating a temporary split copy on disk.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_big_file_slice_parallel(
+    pool_cfg: &UploadPoolConfig,
+    path: &Path,
+    base_offset: u64,
+    slice_len: u64,
+    file_name: &str,
+    counter: Arc<AtomicU64>,
+    cancelled: &Arc<AtomicBool>,
+    secrets: &[String],
+) -> Result<Uploaded, BotError> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(BotError::Upload("Stopped by User!".into()));
     }
     let sockets = PersistentUploadSockets::open(pool_cfg);
-    let res = upload_big_file_with_sockets(
+    let res = upload_big_file_slice_with_sockets(
         sockets.clients(),
         path,
-        total_bytes,
+        base_offset,
+        slice_len,
         file_name,
         counter,
         cancelled,
@@ -237,6 +266,32 @@ pub async fn upload_big_file_with_sockets(
     cancelled: &Arc<AtomicBool>,
     secrets: &[String],
 ) -> Result<Uploaded, BotError> {
+    upload_big_file_slice_with_sockets(
+        clients,
+        path,
+        0,
+        total_bytes,
+        file_name,
+        counter,
+        cancelled,
+        secrets,
+    )
+    .await
+}
+
+/// Upload a byte slice `[base_offset .. base_offset + slice_len]` of `path` reusing already-open
+/// warm `clients` MTProto sockets (zero-copy virtual split).
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_big_file_slice_with_sockets(
+    clients: &[Client],
+    path: &Path,
+    base_offset: u64,
+    slice_len: u64,
+    file_name: &str,
+    counter: Arc<AtomicU64>,
+    cancelled: &Arc<AtomicBool>,
+    secrets: &[String],
+) -> Result<Uploaded, BotError> {
     if cancelled.load(Ordering::Relaxed) {
         return Err(BotError::Upload("Stopped by User!".into()));
     }
@@ -245,7 +300,7 @@ pub async fn upload_big_file_with_sockets(
             "no MTProto upload sockets available".into(),
         ));
     }
-    let total_parts = compute_total_parts(total_bytes)?;
+    let total_parts = compute_total_parts(slice_len)?;
     let conns = clients.len();
     let total_workers = conns * WORKERS_PER_CONNECTION;
     let file_id = generate_file_id();
@@ -260,13 +315,19 @@ pub async fn upload_big_file_with_sockets(
         conns,
         workers = total_workers,
         total_parts,
-        total_bytes,
+        base_offset,
+        slice_len,
         "starting high-throughput multi-socket SaveBigFilePart upload"
     );
 
-    let file = File::open(path)
+    let mut file = File::open(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot open file: {e}")))?;
+    if base_offset > 0 {
+        file.seek(SeekFrom::Start(base_offset))
+            .await
+            .map_err(|e| BotError::Upload(format!("cannot seek file slice: {e}")))?;
+    }
 
     let queue_cap = (total_workers * 2).max(16);
     let queue = Arc::new(BoundedChunkQueue::new(queue_cap));
@@ -277,7 +338,7 @@ pub async fn upload_big_file_with_sockets(
     let reader_queue = Arc::clone(&queue);
     let mut reader_set = JoinSet::new();
     reader_set.spawn(async move {
-        let mut reader = BufReader::with_capacity(FILE_READ_BUF_BYTES, file);
+        let mut reader = BufReader::with_capacity(FILE_READ_BUF_BYTES, file.take(slice_len));
         let mut part_idx: i32 = 0;
         loop {
             if reader_cancel.load(Ordering::Relaxed) {
@@ -349,7 +410,10 @@ pub async fn upload_big_file_with_sockets(
                     }
                     let bytes = match payload_opt.take() {
                         Some(b) => b,
-                        None => read_part_from_disk(&worker_path, part_index, part_len).await?,
+                        None => {
+                            read_part_from_disk(&worker_path, base_offset, part_index, part_len)
+                                .await?
+                        }
                     };
                     let req = tl::functions::upload::SaveBigFilePart {
                         file_id,

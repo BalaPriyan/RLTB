@@ -220,6 +220,10 @@ pub struct TorrentProgress {
     pub eta_secs: Option<u64>,
     /// Resolved torrent name once metadata is available (used to replace `"Fetching metadata..."`).
     pub name: Option<String>,
+    /// Active connected peers count when live stats are available.
+    pub peers_live: Option<u32>,
+    /// Active connected seeders count when live stats are available.
+    pub seeders_live: Option<u32>,
 }
 
 /// Completed torrent output (single or multi-file).
@@ -606,12 +610,21 @@ impl TorrentEngine {
                     } else {
                         None
                     };
+                    let (peers_live, seeders_live) = match stats.live.as_ref() {
+                        Some(l) => (
+                            Some(l.snapshot.peer_stats.live),
+                            Some(l.snapshot.peer_stats.live_seeders),
+                        ),
+                        None => (None, None),
+                    };
                     on_progress(TorrentProgress {
                         downloaded: stats.progress_bytes,
                         total,
                         speed_bps,
                         eta_secs,
                         name: handle.name(),
+                        peers_live,
+                        seeders_live,
                     })
                     .await;
                 }

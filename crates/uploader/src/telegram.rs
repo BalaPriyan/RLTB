@@ -20,7 +20,8 @@ use tokio::fs::File;
 use tokio::io::{AsyncRead, ReadBuf};
 
 use crate::parallel_mtproto::{
-    BIG_FILE_THRESHOLD, UploadPoolConfig, upload_big_file_parallel, upload_big_file_with_sockets,
+    BIG_FILE_THRESHOLD, UploadPoolConfig, upload_big_file_slice_parallel,
+    upload_big_file_slice_with_sockets,
 };
 
 /// Snapshot emitted during file upload.
@@ -326,6 +327,7 @@ async fn upload_path_with_pool(
     pool: Option<&UploadPoolConfig>,
     warm_sockets: Option<&[Client]>,
     path: &Path,
+    slice_offset: u64,
     total_u64: u64,
     total_usize: usize,
     file_name: &str,
@@ -337,16 +339,30 @@ async fn upload_path_with_pool(
         if let Some(clients) = warm_sockets
             && clients.len() > 1
         {
-            return upload_big_file_with_sockets(
-                clients, path, total_u64, file_name, counter, cancelled, secrets,
+            return upload_big_file_slice_with_sockets(
+                clients,
+                path,
+                slice_offset,
+                total_u64,
+                file_name,
+                counter,
+                cancelled,
+                secrets,
             )
             .await;
         }
         if let Some(pool_cfg) = pool
             && pool_cfg.connections > 1
         {
-            return upload_big_file_parallel(
-                pool_cfg, path, total_u64, file_name, counter, cancelled, secrets,
+            return upload_big_file_slice_parallel(
+                pool_cfg,
+                path,
+                slice_offset,
+                total_u64,
+                file_name,
+                counter,
+                cancelled,
+                secrets,
             )
             .await;
         }
@@ -355,10 +371,17 @@ async fn upload_path_with_pool(
     let mut upload_attempt = 0usize;
     loop {
         counter.store(0, Ordering::Relaxed);
-        let file = File::open(path)
+        let mut file = File::open(path)
             .await
             .map_err(|e| BotError::Upload(format!("cannot open file: {e}")))?;
-        let mut reader = ProgressReader::new(file, Arc::clone(&counter));
+        if slice_offset > 0 {
+            use tokio::io::AsyncSeekExt;
+            file.seek(std::io::SeekFrom::Start(slice_offset))
+                .await
+                .map_err(|e| BotError::Upload(format!("cannot seek file slice: {e}")))?;
+        }
+        use tokio::io::AsyncReadExt;
+        let mut reader = ProgressReader::new(file.take(total_u64), Arc::clone(&counter));
         let attempt_res = tokio::select! {
             res = client.upload_stream(&mut reader, total_usize, file_name.to_owned()) => {
                 res.map_err(|e| {
@@ -585,6 +608,10 @@ pub struct UploadOptions {
     pub max_file_bytes: Option<u64>,
     /// Optional local image path attached as Telegram thumbnail for videos/documents.
     pub thumbnail_path: Option<std::path::PathBuf>,
+    /// Starting byte offset inside `path` for zero-copy virtual splitting (`0` = start).
+    pub slice_offset: u64,
+    /// Optional byte length inside `path` for zero-copy virtual splitting (`None` = whole file).
+    pub slice_len: Option<u64>,
 }
 
 /// Upload `path` to `peer` using `grammers` MTProto streaming with periodic progress
@@ -675,7 +702,9 @@ where
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot stat file: {e}")))?;
-    let total_u64 = meta.len();
+    let total_u64 = options
+        .slice_len
+        .unwrap_or_else(|| meta.len().saturating_sub(options.slice_offset));
     let Some((user_client, user_dump_peer, bot_dump_peer)) = hybrid.select_user_route(total_u64)
     else {
         return upload_file_internal(
@@ -711,6 +740,8 @@ where
             file_name: options.file_name,
             max_file_bytes: options.max_file_bytes,
             thumbnail_path: thumb_path,
+            slice_offset: options.slice_offset,
+            slice_len: options.slice_len,
         },
         cancelled,
         Arc::clone(&secrets),
@@ -762,7 +793,9 @@ pub async fn upload_hybrid_part_bytes(
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot stat file: {e}")))?;
-    let total_u64 = meta.len();
+    let total_u64 = options
+        .slice_len
+        .unwrap_or_else(|| meta.len().saturating_sub(options.slice_offset));
     if let Some(max) = options.max_file_bytes
         && total_u64 > max
     {
@@ -806,6 +839,7 @@ pub async fn upload_hybrid_part_bytes(
         pool,
         warm_sockets,
         path,
+        options.slice_offset,
         total_u64,
         total_usize,
         &file_name,
@@ -1047,7 +1081,9 @@ where
     let meta = tokio::fs::metadata(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot stat file: {e}")))?;
-    let total_u64 = meta.len();
+    let total_u64 = options
+        .slice_len
+        .unwrap_or_else(|| meta.len().saturating_sub(options.slice_offset));
     if let Some(max) = options.max_file_bytes
         && total_u64 > max
     {
@@ -1108,6 +1144,7 @@ where
         pool,
         warm_sockets,
         path,
+        options.slice_offset,
         total_u64,
         total_usize,
         &file_name,
@@ -1539,6 +1576,7 @@ where
             pool,
             warm_sockets,
             &item.path,
+            0,
             sz,
             sz_usize,
             &fname,

@@ -43,6 +43,74 @@ pub enum DownloadMode {
     Multipart { connections: usize },
 }
 
+/// Lightweight EWMA rolling speed estimator (reacts within ~2–3s to CDN speed changes).
+struct EwmaSpeed {
+    last_bytes: u64,
+    last_at: Instant,
+    smoothed_bps: f64,
+}
+
+impl EwmaSpeed {
+    fn new(initial_bytes: u64, now: Instant) -> Self {
+        Self {
+            last_bytes: initial_bytes,
+            last_at: now,
+            smoothed_bps: 0.0,
+        }
+    }
+
+    fn update(&mut self, cur_bytes: u64, now: Instant) -> f64 {
+        let dt = now.saturating_duration_since(self.last_at).as_secs_f64();
+        if dt < 0.05 {
+            return self.smoothed_bps;
+        }
+        let delta = cur_bytes.saturating_sub(self.last_bytes) as f64;
+        let inst_bps = delta / dt;
+        // Exponential smoothing factor alpha ~= 0.35 over 500ms ticks (~3s window).
+        self.smoothed_bps = if self.smoothed_bps <= 0.0 {
+            inst_bps
+        } else {
+            self.smoothed_bps * 0.65 + inst_bps * 0.35
+        };
+        self.last_bytes = cur_bytes;
+        self.last_at = now;
+        self.smoothed_bps
+    }
+}
+
+/// Shared host-level cooldown gate so a `429`/`503` response pauses sibling workers cleanly
+/// instead of letting all 16 sockets hammer a rate-limited server at once.
+struct HostCooldown {
+    origin: Instant,
+    until_ms: AtomicU64,
+}
+
+impl HostCooldown {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            until_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn push(&self, delay: Duration) {
+        let now_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let add_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        let target = now_ms.saturating_add(add_ms);
+        self.until_ms.fetch_max(target, Ordering::Relaxed);
+    }
+
+    async fn wait_if_active(&self, cancelled: &Arc<AtomicBool>) -> Result<(), BotError> {
+        let now_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let until = self.until_ms.load(Ordering::Relaxed);
+        if until > now_ms {
+            let wait = Duration::from_millis((until - now_ms).min(60_000));
+            race_cancel(cancelled, tokio::time::sleep(wait)).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Live progress snapshot emitted during an HTTP download.
 #[derive(Debug, Clone, Copy)]
 pub struct HttpProgress {
@@ -348,15 +416,14 @@ impl HttpDownloader {
         let reporter = tokio::spawn(async move {
             let mut tick = tokio::time::interval(PROGRESS_INTERVAL);
             let mut last_ckpt = Instant::now();
+            let mut ewma = EwmaSpeed::new(initial_done, start_inst);
             loop {
                 tick.tick().await;
                 if prog_done.load(Ordering::Relaxed) || prog_cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 let cur = prog_total.load(Ordering::Relaxed);
-                let delta = cur.saturating_sub(initial_done);
-                let elapsed = start_inst.elapsed().as_secs_f64().max(0.001);
-                let speed = delta as f64 / elapsed;
+                let speed = ewma.update(cur, Instant::now());
                 let eta = if speed > 1.0 && cur < total_size {
                     Some(((total_size - cur) as f64 / speed) as u64)
                 } else {
@@ -385,6 +452,7 @@ impl HttpDownloader {
         });
 
         let next_seg = Arc::new(AtomicUsize::new(0));
+        let cooldown = Arc::new(HostCooldown::new());
         let mut join_set = JoinSet::new();
         for _ in 0..worker_count {
             let client = self.client.clone();
@@ -397,6 +465,7 @@ impl HttpDownloader {
             let counters_ref = Arc::clone(&seg_counters);
             let segs_ref = Arc::clone(&segments);
             let cursor = Arc::clone(&next_seg);
+            let cd = Arc::clone(&cooldown);
             join_set.spawn(async move {
                 let _permit = race_cancel(&worker_cancel, permits.acquire_owned())
                     .await?
@@ -422,6 +491,7 @@ impl HttpDownloader {
                         &worker_cancel,
                         &counter,
                         &counters_ref[seg.index],
+                        &cd,
                     )
                     .await?;
                 }
@@ -536,6 +606,7 @@ impl HttpDownloader {
 
         let start_inst = Instant::now();
         let initial_offset = offset;
+        let mut ewma = EwmaSpeed::new(initial_offset, start_inst);
         let mut attempt = 0usize;
 
         loop {
@@ -638,8 +709,7 @@ impl HttpDownloader {
                 }
 
                 if last_emit.elapsed() >= PROGRESS_INTERVAL {
-                    let elapsed = start_inst.elapsed().as_secs_f64().max(0.001);
-                    let speed = offset.saturating_sub(initial_offset) as f64 / elapsed;
+                    let speed = ewma.update(offset, Instant::now());
                     let eta = probe.total_size.and_then(|t| {
                         if speed > 1.0 && offset < t {
                             Some(((t - offset) as f64 / speed) as u64)
@@ -706,6 +776,7 @@ async fn download_segment_positioned(
     cancelled: &Arc<AtomicBool>,
     global_counter: &Arc<AtomicU64>,
     seg_counter: &AtomicU64,
+    cooldown: &HostCooldown,
 ) -> Result<(), BotError> {
     let mut existing = seg_counter.load(Ordering::Relaxed).min(seg.len());
     if existing == seg.len() {
@@ -721,6 +792,7 @@ async fn download_segment_positioned(
         if cancelled.load(Ordering::Relaxed) {
             return Err(BotError::Download("Stopped by User!".into()));
         }
+        cooldown.wait_if_active(cancelled).await?;
         let range_start = seg.start + existing;
         let range_header = format!("bytes={range_start}-{}", seg.end);
         let req = apply_headers(client.get(url).header(RANGE, &range_header), cfg);
@@ -746,6 +818,18 @@ async fn download_segment_positioned(
         if is_retryable_status(status) && attempt < cfg.max_retries {
             let ra = parse_retry_after_secs(resp.headers());
             let delay = backoff_delay(attempt, ra, range_start);
+            if matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+            ) {
+                cooldown.push(delay);
+                warn!(
+                    segment = seg.index,
+                    status = %status,
+                    delay_secs = delay.as_secs(),
+                    "rate-limited; pausing sibling workers"
+                );
+            }
             attempt += 1;
             race_cancel(cancelled, tokio::time::sleep(delay)).await?;
             continue;
@@ -1106,5 +1190,16 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("Stopped"));
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[test]
+    fn ewma_speed_reacts_smoothly_to_rate_changes() {
+        let t0 = Instant::now();
+        let mut ewma = EwmaSpeed::new(0, t0);
+        let s1 = ewma.update(1_000_000, t0 + Duration::from_secs(1));
+        assert!((s1 - 1_000_000.0).abs() < 1.0);
+        let s2 = ewma.update(3_000_000, t0 + Duration::from_secs(2));
+        // 0.65 * 1M + 0.35 * 2M = 1.35M
+        assert!((s2 - 1_350_000.0).abs() < 1.0);
     }
 }

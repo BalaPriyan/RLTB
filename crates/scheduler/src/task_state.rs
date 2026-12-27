@@ -120,6 +120,10 @@ pub struct TaskRecord {
     pub parts_current: usize,
     /// Total parts when uploading a multi-part file (`0` or `1` hides the Parts line).
     pub parts_total: usize,
+    /// Active connected peers count (shown on `/status` for swarm downloads).
+    pub peers_live: Option<u32>,
+    /// Active connected seeders count (shown on `/status` for swarm downloads).
+    pub seeders_live: Option<u32>,
     /// Shared cooperative cancellation flag.
     pub cancelled: Arc<AtomicBool>,
     /// Flag set when `/forcestart` bypasses the download queue.
@@ -162,6 +166,8 @@ impl TaskRecord {
             eta_secs: None,
             parts_current: 0,
             parts_total: 0,
+            peers_live: None,
+            seeders_live: None,
             cancelled,
             force_dl: Arc::new(AtomicBool::new(false)),
             force_up: Arc::new(AtomicBool::new(false)),

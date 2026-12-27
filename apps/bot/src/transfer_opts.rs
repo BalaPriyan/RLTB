@@ -722,6 +722,63 @@ pub fn split_part_name(file_name: &str, part_num: usize, ext_suffix: bool) -> St
 ///
 /// Emits progress via `on_progress(bytes_copied, total_to_copy)` and aborts promptly when
 /// `cancelled` flips to `true`. Returns `[path]` unchanged when splitting is not needed.
+/// A zero-copy byte-range view into a source file ready to upload as one split part.
+#[derive(Debug, Clone)]
+pub struct VirtualSplitPart {
+    pub path: PathBuf,
+    pub offset: u64,
+    pub len: u64,
+    pub file_name: String,
+    pub was_split: bool,
+}
+
+/// Plan zero-copy virtual split slices for `path` without copying or truncating bytes on disk.
+///
+/// For files at or below the active split limit, returns a single unsplit slice covering the whole file.
+pub async fn plan_virtual_splits(
+    path: &Path,
+    max_part_bytes: u64,
+    equal_splits: bool,
+    ext_suffix: bool,
+    has_user_session: bool,
+) -> Result<Vec<VirtualSplitPart>, BotError> {
+    let limit = resolve_leech_split_size_for(max_part_bytes, has_user_session);
+    if limit > max_split_bytes(has_user_session) {
+        return Err(BotError::Upload("split limit exceeds maximum".into()));
+    }
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| BotError::Upload(format!("cannot stat file for split: {e}")))?;
+    let total = meta.len();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file.bin".to_owned());
+    if total <= limit {
+        return Ok(vec![VirtualSplitPart {
+            path: path.to_path_buf(),
+            offset: 0,
+            len: total,
+            file_name,
+            was_split: false,
+        }]);
+    }
+    let plan = plan_split_sizes_for(total, limit, equal_splits, has_user_session);
+    let mut parts = Vec::with_capacity(plan.len());
+    let mut offset = 0u64;
+    for (idx, len) in plan.into_iter().enumerate() {
+        parts.push(VirtualSplitPart {
+            path: path.to_path_buf(),
+            offset,
+            len,
+            file_name: split_part_name(&file_name, idx + 1, ext_suffix),
+            was_split: true,
+        });
+        offset = offset.saturating_add(len);
+    }
+    Ok(parts)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn split_file_if_needed_with_progress<F, Fut>(
     path: &Path,
@@ -1008,6 +1065,42 @@ mod tests {
         assert_eq!(combined, payload);
         // Original unsplit file was renamed in place (zero duplicate leftover).
         assert!(!src.exists());
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn plan_virtual_splits_covers_exact_ranges_without_copying() {
+        let dir = std::env::temp_dir().join(format!("mltb_vsplit_test_{}", std::process::id()));
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let src = dir.join("movie.mkv");
+        let payload = vec![7u8; 25_000];
+        tokio::fs::write(&src, &payload).await.unwrap();
+
+        let parts = plan_virtual_splits(&src, 10_000, false, false, false)
+            .await
+            .unwrap();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|p| p.was_split && p.path == src));
+        assert_eq!(parts[0].offset, 0);
+        assert_eq!(parts[0].len, 10_000);
+        assert_eq!(parts[1].offset, 10_000);
+        assert_eq!(parts[1].len, 10_000);
+        assert_eq!(parts[2].offset, 20_000);
+        assert_eq!(parts[2].len, 5_000);
+        assert_eq!(parts[0].file_name, "movie.part001.mkv");
+        assert_eq!(parts[2].file_name, "movie.part003.mkv");
+        let ext_parts = plan_virtual_splits(&src, 10_000, false, true, false)
+            .await
+            .unwrap();
+        assert_eq!(ext_parts[0].file_name, "movie.mkv.001");
+        assert_eq!(ext_parts[2].file_name, "movie.mkv.003");
+        let mut count = 0;
+        let mut rd = tokio::fs::read_dir(&dir).await.unwrap();
+        while let Ok(Some(_)) = rd.next_entry().await {
+            count += 1;
+        }
+        assert_eq!(count, 1);
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 
