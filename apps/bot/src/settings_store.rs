@@ -54,6 +54,7 @@ const BOT_VAR_KEYS: &[&str] = &[
     "BOT_MAX_TASKS",
     "USER_MAX_TASKS",
     "UPLOAD_CONNECTIONS",
+    "DOWNLOAD_CONNECTIONS",
     "HTTP_CONNECTIONS",
     "TORRENT_METADATA_TIMEOUT",
     "TORRENT_STALL_TIMEOUT",
@@ -114,6 +115,7 @@ pub struct RuntimeSettings {
     pub bot_max_tasks: usize,
     pub user_max_tasks: usize,
     pub upload_connections: usize,
+    pub download_connections: usize,
     pub http_connections: usize,
     pub torrent_metadata_timeout: u64,
     pub torrent_stall_timeout: u64,
@@ -174,6 +176,7 @@ impl RuntimeSettings {
             "BOT_MAX_TASKS": i64::try_from(self.bot_max_tasks).unwrap_or(0),
             "USER_MAX_TASKS": i64::try_from(self.user_max_tasks).unwrap_or(0),
             "UPLOAD_CONNECTIONS": i64::try_from(self.upload_connections).unwrap_or(4),
+            "DOWNLOAD_CONNECTIONS": i64::try_from(self.download_connections).unwrap_or(6),
             "HTTP_CONNECTIONS": i64::try_from(self.http_connections).unwrap_or(8),
             "TORRENT_METADATA_TIMEOUT": i64::try_from(self.torrent_metadata_timeout).unwrap_or(120),
             "TORRENT_STALL_TIMEOUT": i64::try_from(self.torrent_stall_timeout).unwrap_or(300),
@@ -409,12 +412,14 @@ pub struct SettingsStore {
     dm_started: RwLock<HashSet<i64>>,
     dm_peers: RwLock<HashMap<i64, grammers_session::types::PeerRef>>,
     bot_username: RwLock<String>,
+    telegram_api: std::sync::atomic::AtomicI32,
     session: RwLock<Option<Arc<mltb_telegram::MongoSession>>>,
     bot_upload_pool: RwLock<Option<mltb_uploader::parallel_mtproto::UploadPoolConfig>>,
     user_session: RwLock<Option<Arc<crate::user_client::UserSessionHandle>>>,
     torrent_engine: RwLock<Option<Arc<mltb_downloader::torrent::TorrentEngine>>>,
     queues: RwLock<Option<crate::transfer_opts::QueueLimits>>,
     task_limits: RwLock<(usize, usize)>,
+    rss_notify: Arc<tokio::sync::Notify>,
     has_user_session: std::sync::atomic::AtomicBool,
     db: Option<Arc<MongoDatabase>>,
     status_ui: Arc<StatusUi>,
@@ -438,11 +443,13 @@ impl SettingsStore {
             dm_started: RwLock::new(HashSet::new()),
             dm_peers: RwLock::new(HashMap::new()),
             bot_username: RwLock::new(String::new()),
+            telegram_api: std::sync::atomic::AtomicI32::new(0),
             session: RwLock::new(None),
             bot_upload_pool: RwLock::new(None),
             user_session: RwLock::new(None),
             torrent_engine: RwLock::new(None),
             queues: RwLock::new(None),
+            rss_notify: Arc::new(tokio::sync::Notify::new()),
             has_user_session: std::sync::atomic::AtomicBool::new(false),
             db,
             status_ui,
@@ -474,9 +481,18 @@ impl SettingsStore {
         self.bot_username.read().await.clone()
     }
 
-    /// Attach the persistent `MongoSession` so `LEECH_DUMP_CHAT` resolves across restarts.
-    pub async fn set_session(&self, session: Arc<mltb_telegram::MongoSession>) {
+    /// Attach the persistent `MongoSession` and Telegram API ID for multi-DC parallel transfers.
+    pub async fn set_session(&self, api_id: i32, session: Arc<mltb_telegram::MongoSession>) {
+        self.telegram_api
+            .store(api_id, std::sync::atomic::Ordering::Relaxed);
         *self.session.write().await = Some(session);
+    }
+
+    /// Snapshot `(telegram_api, session)` for parallel MTProto downloads.
+    pub async fn session_with_api(&self) -> Option<(i32, Arc<mltb_telegram::MongoSession>)> {
+        let api = self.telegram_api.load(std::sync::atomic::Ordering::Relaxed);
+        let sess = self.session.read().await.clone()?;
+        Some((api, sess))
     }
 
     /// Store the multi-connection MTProto upload pool config for bot uploads.
@@ -513,6 +529,15 @@ impl SettingsStore {
     /// Current default HTTP download connection count (`HTTP_CONNECTIONS`, 1..=16).
     pub async fn http_connections(&self) -> usize {
         self.global.read().await.http_connections.clamp(1, 16)
+    }
+
+    /// Current parallel MTProto Telegram media download connection count (`DOWNLOAD_CONNECTIONS`, 1..=12).
+    pub async fn download_connections(&self) -> usize {
+        self.global
+            .read()
+            .await
+            .download_connections
+            .clamp(1, mltb_telegram::MAX_DOWNLOAD_CONNECTIONS)
     }
 
     /// Attach live [`crate::transfer_opts::QueueLimits`] so `/bsetting` updates take effect immediately.
@@ -669,6 +694,12 @@ impl SettingsStore {
         (g.rss_delay, g.rss_chat)
     }
 
+    /// Notify handle signalled when `RSS_DELAY` changes or settings reset so monitor wakes promptly.
+    #[must_use]
+    pub fn rss_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.rss_notify)
+    }
+
     /// Register a 60-second input prompt for `(chat_id, user_id)`.
     pub async fn set_prompt(&self, chat_id: i64, user_id: i64, kind: PendingKind) {
         self.prompts.lock().await.insert(
@@ -702,19 +733,25 @@ impl SettingsStore {
         let mut g = self.global.write().await;
         let summary = match key {
             "STATUS_UPDATE_INTERVAL" => {
-                let n = val
-                    .parse::<u64>()
-                    .map_err(|_| "Enter seconds (1..=60)".to_owned())?
-                    .clamp(1, 60);
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_STATUS_UPDATE_INTERVAL
+                } else {
+                    val.parse::<u64>()
+                        .map_err(|_| "Enter seconds (1..=60) or - for default".to_owned())?
+                }
+                .clamp(1, 60);
                 g.status_update_interval = n;
                 self.status_ui.set_refresh_interval(n);
                 n.to_string()
             }
             "STATUS_LIMIT" => {
-                let n = val
-                    .parse::<usize>()
-                    .map_err(|_| "Enter count (1..=20)".to_owned())?
-                    .clamp(1, 20);
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_STATUS_LIMIT
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter count (1..=20) or - for default".to_owned())?
+                }
+                .clamp(1, 20);
                 g.status_limit = n;
                 self.status_ui.set_status_limit(n);
                 n.to_string()
@@ -799,23 +836,32 @@ impl SettingsStore {
                 g.name_substitute.clone()
             }
             "QUEUE_ALL" => {
-                let n = val
-                    .parse::<usize>()
-                    .map_err(|_| "Enter integer >= 0".to_owned())?;
+                let n = if val == "-" {
+                    0
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter integer >= 0 (0 or - = unlimited)".to_owned())?
+                };
                 g.queue_all = n;
                 n.to_string()
             }
             "QUEUE_DOWNLOAD" => {
-                let n = val
-                    .parse::<usize>()
-                    .map_err(|_| "Enter integer >= 0".to_owned())?;
+                let n = if val == "-" {
+                    0
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter integer >= 0 (0 or - = unlimited)".to_owned())?
+                };
                 g.queue_download = n;
                 n.to_string()
             }
             "QUEUE_UPLOAD" => {
-                let n = val
-                    .parse::<usize>()
-                    .map_err(|_| "Enter integer >= 0".to_owned())?;
+                let n = if val == "-" {
+                    0
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter integer >= 0 (0 or - = unlimited)".to_owned())?
+                };
                 g.queue_upload = n;
                 n.to_string()
             }
@@ -844,10 +890,21 @@ impl SettingsStore {
                     mltb_config::DEFAULT_UPLOAD_CONNECTIONS
                 } else {
                     val.parse::<usize>()
-                        .map_err(|_| "Enter integer (1..=8)".to_owned())?
+                        .map_err(|_| "Enter integer (1..=12)".to_owned())?
                 }
                 .clamp(1, mltb_uploader::parallel_mtproto::MAX_UPLOAD_CONNECTIONS);
                 g.upload_connections = n;
+                n.to_string()
+            }
+            "DOWNLOAD_CONNECTIONS" => {
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_DOWNLOAD_CONNECTIONS
+                } else {
+                    val.parse::<usize>()
+                        .map_err(|_| "Enter integer (1..=12)".to_owned())?
+                }
+                .clamp(1, mltb_telegram::MAX_DOWNLOAD_CONNECTIONS);
+                g.download_connections = n;
                 n.to_string()
             }
             "HTTP_CONNECTIONS" => {
@@ -865,10 +922,11 @@ impl SettingsStore {
                 let n = if val == "-" {
                     mltb_config::DEFAULT_TORRENT_METADATA_TIMEOUT_SECS
                 } else {
-                    val.parse::<u64>()
-                        .map_err(|_| "Enter seconds (30..=3600)".to_owned())?
-                }
-                .clamp(30, 3_600);
+                    let parsed = val
+                        .parse::<u64>()
+                        .map_err(|_| "Enter 0 (disable) or seconds (30..=3600)".to_owned())?;
+                    mltb_config::normalize_torrent_metadata_timeout(parsed)
+                };
                 g.torrent_metadata_timeout = n;
                 n.to_string()
             }
@@ -876,18 +934,22 @@ impl SettingsStore {
                 let n = if val == "-" {
                     mltb_config::DEFAULT_TORRENT_STALL_TIMEOUT_SECS
                 } else {
-                    val.parse::<u64>()
-                        .map_err(|_| "Enter seconds (60..=3600)".to_owned())?
-                }
-                .clamp(60, 3_600);
+                    let parsed = val
+                        .parse::<u64>()
+                        .map_err(|_| "Enter 0 (disable) or seconds (60..=3600)".to_owned())?;
+                    mltb_config::normalize_torrent_stall_timeout(parsed)
+                };
                 g.torrent_stall_timeout = n;
                 n.to_string()
             }
             "RSS_DELAY" => {
-                let n = val
-                    .parse::<u64>()
-                    .map_err(|_| "Enter seconds (60..=86400)".to_owned())?
-                    .clamp(60, 86_400);
+                let n = if val == "-" {
+                    mltb_config::DEFAULT_RSS_DELAY
+                } else {
+                    val.parse::<u64>()
+                        .map_err(|_| "Enter seconds (60..=86400) or - for default".to_owned())?
+                }
+                .clamp(60, 86_400);
                 g.rss_delay = n;
                 n.to_string()
             }
@@ -935,6 +997,9 @@ impl SettingsStore {
         if update_torrent_timeouts && let Some(engine) = self.torrent_engine.read().await.as_ref() {
             engine.set_timeouts(t_meta, t_stall);
         }
+        if key == "RSS_DELAY" {
+            self.rss_notify.notify_waiters();
+        }
 
         if let Some(db) = &self.db {
             if let Err(err) = db.update_config(doc).await {
@@ -980,6 +1045,7 @@ impl SettingsStore {
             "BOT_MAX_TASKS" => g.bot_max_tasks.to_string(),
             "USER_MAX_TASKS" => g.user_max_tasks.to_string(),
             "UPLOAD_CONNECTIONS" => g.upload_connections.to_string(),
+            "DOWNLOAD_CONNECTIONS" => g.download_connections.to_string(),
             "HTTP_CONNECTIONS" => g.http_connections.to_string(),
             "TORRENT_METADATA_TIMEOUT" => g.torrent_metadata_timeout.to_string(),
             "TORRENT_STALL_TIMEOUT" => g.torrent_stall_timeout.to_string(),
@@ -1087,6 +1153,7 @@ impl SettingsStore {
             engine.set_timeouts(base.torrent_metadata_timeout, base.torrent_stall_timeout);
         }
         *self.global.write().await = base.clone();
+        self.rss_notify.notify_waiters();
         if let Some(db) = &self.db
             && let Err(err) = db.update_config(base.to_doc()).await
         {
@@ -1404,8 +1471,12 @@ impl SettingsStore {
                 )
             }
             "UPLOAD_CONNECTIONS" => format!(
-                "\n<i>Parallel MTProto TCP sockets per large-file upload (1..=8; 1 = single-socket fallback; default {}). Changes take effect immediately without restart.</i>",
+                "\n<i>Parallel MTProto TCP sockets per large-file upload (1..=12; 1 = single-socket fallback; default {}). Changes take effect immediately without restart.</i>",
                 mltb_config::DEFAULT_UPLOAD_CONNECTIONS
+            ),
+            "DOWNLOAD_CONNECTIONS" => format!(
+                "\n<i>Parallel MTProto TCP sockets per large Telegram media download (1..=12; 1 = single-stream fallback; default {}). Changes take effect immediately without restart.</i>",
+                mltb_config::DEFAULT_DOWNLOAD_CONNECTIONS
             ),
             "HTTP_CONNECTIONS" => format!(
                 "\n<i>Default parallel HTTP Range connections per /leech download when -c is omitted (1..=16; default {}).</i>",
@@ -1416,11 +1487,11 @@ impl SettingsStore {
                     .to_owned()
             }
             "TORRENT_METADATA_TIMEOUT" => format!(
-                "\n<i>Magnet/metadata resolution timeout in seconds (30..=3600; default {}).</i>",
+                "\n<i>Magnet/metadata resolution timeout in seconds (30..=3600, 0 = disable, - = default {}).</i>",
                 mltb_config::DEFAULT_TORRENT_METADATA_TIMEOUT_SECS
             ),
             "TORRENT_STALL_TIMEOUT" => format!(
-                "\n<i>Zero-progress stall timeout in seconds before aborting a torrent (60..=3600; default {}).</i>",
+                "\n<i>Zero-progress stall timeout in seconds before aborting a torrent (60..=3600, 0 = disable, - = default {}).</i>",
                 mltb_config::DEFAULT_TORRENT_STALL_TIMEOUT_SECS
             ),
             _ => String::new(),
@@ -2060,6 +2131,7 @@ mod tests {
             bot_max_tasks: 0,
             user_max_tasks: 0,
             upload_connections: 4,
+            download_connections: 6,
             http_connections: 8,
             torrent_metadata_timeout: 120,
             torrent_stall_timeout: 300,
@@ -2250,11 +2322,19 @@ mod tests {
 
         assert_eq!(
             store
-                .apply_bot_setting("UPLOAD_CONNECTIONS", "6")
+                .apply_bot_setting("UPLOAD_CONNECTIONS", "10")
                 .await
                 .unwrap(),
-            "6"
+            "10"
         );
+        assert_eq!(
+            store
+                .apply_bot_setting("DOWNLOAD_CONNECTIONS", "9")
+                .await
+                .unwrap(),
+            "9"
+        );
+        assert_eq!(store.download_connections().await, 9);
         assert_eq!(
             store
                 .apply_bot_setting("HTTP_CONNECTIONS", "12")
@@ -2286,6 +2366,43 @@ mod tests {
 
         store.reset_bot_settings().await;
         assert_eq!(store.http_connections().await, 8);
+        assert_eq!(store.download_connections().await, 6);
         assert_eq!(store.global.read().await.upload_connections, 4);
+
+        // `0` disables torrent timeouts instead of clamping up to 30/60s.
+        assert_eq!(
+            store
+                .apply_bot_setting("TORRENT_METADATA_TIMEOUT", "0")
+                .await
+                .unwrap(),
+            "0"
+        );
+        assert_eq!(
+            store
+                .apply_bot_setting("TORRENT_STALL_TIMEOUT", "0")
+                .await
+                .unwrap(),
+            "0"
+        );
+        assert_eq!(store.global.read().await.torrent_metadata_timeout, 0);
+        assert_eq!(store.global.read().await.torrent_stall_timeout, 0);
+
+        // `-` consistently resets/clears every numeric setting shown in the editor prompt.
+        for (k, val, reset_expected) in [
+            ("STATUS_UPDATE_INTERVAL", "15", "3"),
+            ("STATUS_LIMIT", "12", "4"),
+            ("QUEUE_ALL", "5", "0"),
+            ("QUEUE_DOWNLOAD", "4", "0"),
+            ("QUEUE_UPLOAD", "3", "0"),
+            ("RSS_DELAY", "1800", "600"),
+            ("TORRENT_METADATA_TIMEOUT", "0", "120"),
+            ("TORRENT_STALL_TIMEOUT", "0", "300"),
+        ] {
+            assert_eq!(store.apply_bot_setting(k, val).await.unwrap(), val);
+            assert_eq!(
+                store.apply_bot_setting(k, "-").await.unwrap(),
+                reset_expected
+            );
+        }
     }
 }

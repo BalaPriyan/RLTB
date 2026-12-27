@@ -86,6 +86,7 @@ fn build_non_secret_config_doc(config: &Config) -> mltb_database::bson::Document
         "BOT_MAX_TASKS": i64::try_from(config.bot_max_tasks).unwrap_or(0),
         "USER_MAX_TASKS": i64::try_from(config.user_max_tasks).unwrap_or(0),
         "UPLOAD_CONNECTIONS": i64::try_from(config.upload_connections).unwrap_or(4),
+        "DOWNLOAD_CONNECTIONS": i64::try_from(config.download_connections).unwrap_or(6),
         "HTTP_CONNECTIONS": i64::try_from(config.http_connections).unwrap_or(8),
         "TORRENT_METADATA_TIMEOUT": i64::try_from(config.torrent_metadata_timeout).unwrap_or(120),
         "TORRENT_STALL_TIMEOUT": i64::try_from(config.torrent_stall_timeout).unwrap_or(300),
@@ -171,6 +172,11 @@ fn apply_db_config_overrides(config: &mut Config, doc: &mltb_database::bson::Doc
         config.upload_connections =
             n.clamp(1, mltb_uploader::parallel_mtproto::MAX_UPLOAD_CONNECTIONS);
     }
+    if let Ok(v) = doc.get_i64("DOWNLOAD_CONNECTIONS")
+        && let Ok(n) = usize::try_from(v)
+    {
+        config.download_connections = n.clamp(1, mltb_telegram::MAX_DOWNLOAD_CONNECTIONS);
+    }
     if let Ok(v) = doc.get_i64("HTTP_CONNECTIONS")
         && let Ok(n) = usize::try_from(v)
     {
@@ -179,12 +185,12 @@ fn apply_db_config_overrides(config: &mut Config, doc: &mltb_database::bson::Doc
     if let Ok(v) = doc.get_i64("TORRENT_METADATA_TIMEOUT")
         && let Ok(n) = u64::try_from(v)
     {
-        config.torrent_metadata_timeout = n.clamp(30, 3_600);
+        config.torrent_metadata_timeout = mltb_config::normalize_torrent_metadata_timeout(n);
     }
     if let Ok(v) = doc.get_i64("TORRENT_STALL_TIMEOUT")
         && let Ok(n) = u64::try_from(v)
     {
-        config.torrent_stall_timeout = n.clamp(60, 3_600);
+        config.torrent_stall_timeout = mltb_config::normalize_torrent_stall_timeout(n);
     }
     if let Ok(v) = doc.get_bool("INCOMPLETE_TASK_NOTIFIER") {
         config.incomplete_task_notifier = v;
@@ -383,6 +389,7 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
         bot_max_tasks: config.bot_max_tasks,
         user_max_tasks: config.user_max_tasks,
         upload_connections: config.upload_connections,
+        download_connections: config.download_connections,
         http_connections: config.http_connections,
         torrent_metadata_timeout: config.torrent_metadata_timeout,
         torrent_stall_timeout: config.torrent_stall_timeout,
@@ -411,7 +418,9 @@ pub async fn initialize() -> Result<Bootstrapped, BotError> {
             },
         );
     settings_store.set_bot_upload_pool(bot_upload_pool).await;
-    settings_store.set_session(session).await;
+    settings_store
+        .set_session(config.telegram_api, session)
+        .await;
     settings_store.load_users_from_db().await;
     let rss = Arc::new(RssManager::new(
         db.clone(),
@@ -547,6 +556,7 @@ mod tests {
             user_max_tasks: 0,
             bot_max_tasks: 0,
             upload_connections: 4,
+            download_connections: 6,
             http_connections: 8,
             torrent_metadata_timeout: 120,
             torrent_stall_timeout: 300,
@@ -577,6 +587,7 @@ mod tests {
             "INCLUDED_EXTENSIONS": "mp4 mkv",
             "NAME_SUBSTITUTE": "foo/bar/s",
             "UPLOAD_CONNECTIONS": 6_i64,
+            "DOWNLOAD_CONNECTIONS": 8_i64,
             "HTTP_CONNECTIONS": 12_i64,
             "TORRENT_METADATA_TIMEOUT": 180_i64,
             "TORRENT_STALL_TIMEOUT": 420_i64,
@@ -592,9 +603,18 @@ mod tests {
         assert!(cfg.included_extensions.contains("mkv"));
         assert_eq!(format_name_sub_rules(&cfg.name_substitute), "foo/bar/s");
         assert_eq!(cfg.upload_connections, 6);
+        assert_eq!(cfg.download_connections, 8);
         assert_eq!(cfg.http_connections, 12);
         assert_eq!(cfg.torrent_metadata_timeout, 180);
         assert_eq!(cfg.torrent_stall_timeout, 420);
+
+        let disable_overrides = doc! {
+            "TORRENT_METADATA_TIMEOUT": 0_i64,
+            "TORRENT_STALL_TIMEOUT": 0_i64,
+        };
+        apply_db_config_overrides(&mut cfg, &disable_overrides);
+        assert_eq!(cfg.torrent_metadata_timeout, 0);
+        assert_eq!(cfg.torrent_stall_timeout, 0);
         assert_eq!(cfg.bot_token, "7480227009:super_secret_token");
     }
 }

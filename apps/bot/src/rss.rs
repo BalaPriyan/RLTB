@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use grammers_client::Client;
 use grammers_client::message::{Message as GrMessage, ReplyMarkup};
@@ -558,19 +558,27 @@ impl RssManager {
         client: Client,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
+        let rss_notify = self.settings.rss_notify();
         tokio::spawn(async move {
+            let mut last_poll = Instant::now();
             loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let (delay, rss_chat) = self.settings.rss_config().await;
+                let notified = rss_notify.notified();
+                let (delay, _) = self.settings.rss_config().await;
+                let remaining =
+                    Duration::from_secs(delay.max(60)).saturating_sub(last_poll.elapsed());
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(delay.max(60))) => {
+                    () = tokio::time::sleep(remaining) => {
                         if *shutdown_rx.borrow() {
                             break;
                         }
+                        let (_, rss_chat) = self.settings.rss_config().await;
                         self.poll_once(&client, rss_chat).await;
+                        last_poll = Instant::now();
                     }
+                    () = notified => {}
                     changed = shutdown_rx.changed() => {
                         if changed.is_err() || *shutdown_rx.borrow() {
                             break;

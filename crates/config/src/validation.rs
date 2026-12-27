@@ -68,6 +68,7 @@ mod tests {
             user_max_tasks: 0,
             bot_max_tasks: 0,
             upload_connections: 4,
+            download_connections: 6,
             http_connections: 8,
             torrent_metadata_timeout: 120,
             torrent_stall_timeout: 300,

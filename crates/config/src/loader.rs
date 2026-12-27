@@ -28,8 +28,11 @@ pub const DEFAULT_LOG_FILE: &str = "log.txt";
 /// Default HTTP health-check server port (`BASE_URL_PORT` / `PORT`, `0` disables).
 pub const DEFAULT_BASE_URL_PORT: u16 = 8080;
 
-/// Default parallel MTProto connections per big-file upload (`UPLOAD_CONNECTIONS`, `1..=8`).
+/// Default parallel MTProto connections per big-file upload (`UPLOAD_CONNECTIONS`, `1..=12`).
 pub const DEFAULT_UPLOAD_CONNECTIONS: usize = 4;
+
+/// Default parallel MTProto connections per Telegram media download (`DOWNLOAD_CONNECTIONS`, `1..=12`).
+pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 6;
 
 /// Default parallel HTTP Range connections per `/leech` download (`HTTP_CONNECTIONS`, `1..=16`).
 pub const DEFAULT_HTTP_CONNECTIONS: usize = 8;
@@ -39,6 +42,34 @@ pub const DEFAULT_TORRENT_METADATA_TIMEOUT_SECS: u64 = 120;
 
 /// Default BitTorrent stall timeout in seconds (`TORRENT_STALL_TIMEOUT`, `0` disables).
 pub const DEFAULT_TORRENT_STALL_TIMEOUT_SECS: u64 = 300;
+
+/// Normalize `TORRENT_METADATA_TIMEOUT`: `0` disables, otherwise clamp to `30..=3600` seconds.
+#[must_use]
+pub const fn normalize_torrent_metadata_timeout(secs: u64) -> u64 {
+    if secs == 0 {
+        0
+    } else if secs < 30 {
+        30
+    } else if secs > 3_600 {
+        3_600
+    } else {
+        secs
+    }
+}
+
+/// Normalize `TORRENT_STALL_TIMEOUT`: `0` disables, otherwise clamp to `60..=3600` seconds.
+#[must_use]
+pub const fn normalize_torrent_stall_timeout(secs: u64) -> u64 {
+    if secs == 0 {
+        0
+    } else if secs < 60 {
+        60
+    } else if secs > 3_600 {
+        3_600
+    } else {
+        secs
+    }
+}
 
 /// Maximum single-file upload size for Telegram MTProto bot uploads.
 ///
@@ -134,8 +165,10 @@ pub struct Config {
     pub user_max_tasks: usize,
     /// Max concurrent active tasks across the whole bot (`0` = unlimited).
     pub bot_max_tasks: usize,
-    /// Dedicated MTProto connections per big-file (`> 10 MiB`) upload (`UPLOAD_CONNECTIONS`, `1..=8`).
+    /// Dedicated MTProto connections per big-file (`> 10 MiB`) upload (`UPLOAD_CONNECTIONS`, `1..=12`).
     pub upload_connections: usize,
+    /// Dedicated MTProto connections per Telegram media (`> 10 MiB`) download (`DOWNLOAD_CONNECTIONS`, `1..=12`).
+    pub download_connections: usize,
     /// Default parallel HTTP Range connections per download (`HTTP_CONNECTIONS`, `1..=16`).
     pub http_connections: usize,
     /// BitTorrent magnet metadata resolution timeout in seconds (`0` disables).
@@ -242,7 +275,14 @@ impl Config {
                 DEFAULT_UPLOAD_CONNECTIONS,
                 BotError::Config
             )?
-            .clamp(1, 8),
+            .clamp(1, 12),
+            download_connections: parse_env!(
+                "DOWNLOAD_CONNECTIONS",
+                usize,
+                DEFAULT_DOWNLOAD_CONNECTIONS,
+                BotError::Config
+            )?
+            .clamp(1, 12),
             http_connections: parse_env!(
                 "HTTP_CONNECTIONS",
                 usize,
@@ -250,18 +290,18 @@ impl Config {
                 BotError::Config
             )?
             .clamp(1, 16),
-            torrent_metadata_timeout: parse_env!(
+            torrent_metadata_timeout: normalize_torrent_metadata_timeout(parse_env!(
                 "TORRENT_METADATA_TIMEOUT",
                 u64,
                 DEFAULT_TORRENT_METADATA_TIMEOUT_SECS,
                 BotError::Config
-            )?,
-            torrent_stall_timeout: parse_env!(
+            )?),
+            torrent_stall_timeout: normalize_torrent_stall_timeout(parse_env!(
                 "TORRENT_STALL_TIMEOUT",
                 u64,
                 DEFAULT_TORRENT_STALL_TIMEOUT_SECS,
                 BotError::Config
-            )?,
+            )?),
             database_url: optional_env!("DATABASE_URL", ""),
             database_name: optional_env!("DATABASE_NAME", DEFAULT_DATABASE_NAME),
             incomplete_task_notifier: environment::bool_from_env(
@@ -330,5 +370,18 @@ mod tests {
             resolve_leech_split_size_for(MAX_USER_PREMIUM_UPLOAD_BYTES + 1, true),
             MAX_USER_PREMIUM_UPLOAD_BYTES
         );
+    }
+
+    #[test]
+    fn torrent_timeout_normalization_preserves_zero_and_clamps_nonzero() {
+        assert_eq!(normalize_torrent_metadata_timeout(0), 0);
+        assert_eq!(normalize_torrent_metadata_timeout(5), 30);
+        assert_eq!(normalize_torrent_metadata_timeout(120), 120);
+        assert_eq!(normalize_torrent_metadata_timeout(9_999), 3_600);
+
+        assert_eq!(normalize_torrent_stall_timeout(0), 0);
+        assert_eq!(normalize_torrent_stall_timeout(10), 60);
+        assert_eq!(normalize_torrent_stall_timeout(300), 300);
+        assert_eq!(normalize_torrent_stall_timeout(9_999), 3_600);
     }
 }

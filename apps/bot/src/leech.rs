@@ -33,7 +33,6 @@ use mltb_downloader::torrent::{TorrentEngine, TorrentSource};
 use mltb_scheduler::{TaskRecord, TaskStatus};
 use mltb_security::redact_error;
 use mltb_telegram::html_message;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
@@ -53,8 +52,6 @@ use crate::user_client::UserSessionHandle;
 
 const DOWNLOAD_ROOT: &str = "downloads";
 const MAX_BULK_LINKS: usize = 100;
-const TG_DL_CHUNK_BYTES: i32 = 512 * 1024;
-const TG_DL_MAX_TRANSIENT_RETRIES: usize = 8;
 
 /// Truncate long error strings cleanly on a UTF-8 boundary so HTML replies never exceed
 /// Telegram's 4096-character `MESSAGE_TOO_LONG` limit after escaping.
@@ -318,6 +315,59 @@ pub fn extract_bulk_links(raw: &str, start: usize, end: usize) -> Vec<String> {
     all[s..e].iter().take(MAX_BULK_LINKS).cloned().collect()
 }
 
+fn check_bulk_task_slots(
+    requested: usize,
+    active_bot: usize,
+    bot_max: usize,
+    active_user: usize,
+    user_max: usize,
+) -> Result<(), String> {
+    if bot_max > 0 {
+        let rem = bot_max.saturating_sub(active_bot);
+        if rem == 0 {
+            return Err(format!(
+                "❌ Bot task limit reached (<code>{bot_max}</code> active tasks)."
+            ));
+        }
+        if requested > rem {
+            return Err(format!(
+                "❌ Bot task limit allows at most <code>{rem}</code> more task(s) right now (requested <code>{requested}</code>). Slice with <code>/leech -b 1:{rem}</code> or wait."
+            ));
+        }
+    }
+    if user_max > 0 {
+        let rem = user_max.saturating_sub(active_user);
+        if rem == 0 {
+            return Err(format!(
+                "❌ Your active task limit reached (<code>{user_max}</code>)."
+            ));
+        }
+        if requested > rem {
+            return Err(format!(
+                "❌ Your task limit allows at most <code>{rem}</code> more task(s) right now (requested <code>{requested}</code>). Slice with <code>/leech -b 1:{rem}</code> or wait."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parallel_dl_tool_label(conns: usize) -> &'static str {
+    match conns {
+        2 => "grammers-dl (2x)",
+        3 => "grammers-dl (3x)",
+        4 => "grammers-dl (4x)",
+        5 => "grammers-dl (5x)",
+        6 => "grammers-dl (6x)",
+        7 => "grammers-dl (7x)",
+        8 => "grammers-dl (8x)",
+        9 => "grammers-dl (9x)",
+        10 => "grammers-dl (10x)",
+        11 => "grammers-dl (11x)",
+        12 => "grammers-dl (12x)",
+        _ => "grammers-dl",
+    }
+}
+
 fn encode_basic_auth(user: &str, pass: &str) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let raw = format!("{user}:{pass}");
@@ -544,6 +594,19 @@ impl LeechManager {
             let Some(dm_peer) = ensure_dm_started(&message, &self.settings_store).await else {
                 return;
             };
+            let owner_uid_opt = message.sender_id().and_then(|id| id.bot_api_dialog_id());
+            let (user_max, bot_max) = self.settings_store.task_limits().await;
+            let active_bot = self.status_ui.tasks.len().await;
+            let active_user = match owner_uid_opt {
+                Some(uid) if user_max > 0 => self.status_ui.tasks.count_for_user(uid).await,
+                _ => 0,
+            };
+            if let Err(err_html) =
+                check_bulk_task_slots(links.len(), active_bot, bot_max, active_user, user_max)
+            {
+                let _ = message.reply(html_message(&err_html)).await;
+                return;
+            }
             let count_s = links.len().to_string();
             let dump_suffix = if self
                 .settings_store
@@ -1266,133 +1329,63 @@ impl LeechManager {
                         .await;
                         return;
                     }
+                    let dl_conns = self.settings_store.download_connections().await;
+                    let session_info = self.settings_store.session_with_api().await;
                     let total_opt = match &media {
                         Media::Document(doc) => doc.size().and_then(|s| u64::try_from(s).ok()),
                         _ => None,
                     };
-                    let mut file = match tokio::fs::File::create(&dest).await {
-                        Ok(f) => f,
-                        Err(err) => {
-                            self.finish_error(
-                                &message,
-                                task_id,
-                                cmd_mid,
-                                chat_id,
-                                &out_dir,
-                                &err.to_string(),
-                            )
+                    if dl_conns > 1
+                        && session_info.is_some()
+                        && total_opt.is_some_and(|s| s > mltb_telegram::PARALLEL_DL_THRESHOLD)
+                    {
+                        prog_tasks
+                            .set_tool(task_id, parallel_dl_tool_label(dl_conns))
                             .await;
-                            return;
-                        }
-                    };
-                    let mut stream = client.iter_download(&media).chunk_size(TG_DL_CHUNK_BYTES);
-                    let mut done = 0u64;
-                    let mut chunks_done = 0i32;
-                    let mut transient_retries = 0usize;
-                    let started = Instant::now();
-                    let mut last_emit = Instant::now();
-                    loop {
-                        if cancelled.load(Ordering::Relaxed) {
-                            drop(file);
-                            self.finish_error(
-                                &message,
-                                task_id,
-                                cmd_mid,
-                                chat_id,
-                                &out_dir,
-                                "Stopped by User!",
-                            )
-                            .await;
-                            return;
-                        }
-                        match stream.next().await {
-                            Ok(Some(chunk)) => {
-                                transient_retries = 0;
-                                if let Err(err) = file.write_all(&chunk).await {
-                                    self.finish_error(
-                                        &message,
+                        prog_ui.update_status(chat_id, true).await;
+                    }
+                    let dl_tasks = Arc::clone(&prog_tasks);
+                    let dl_ui = Arc::clone(&prog_ui);
+                    let api_id = session_info.as_ref().map_or(0, |(id, _)| *id);
+                    let sess_ref = session_info.as_ref().map(|(_, s)| s);
+                    match mltb_telegram::download_media_parallel(
+                        &client,
+                        sess_ref,
+                        api_id,
+                        &media,
+                        &dest,
+                        dl_conns,
+                        Arc::clone(&cancelled),
+                        &task_secrets,
+                        move |p| {
+                            let tasks = Arc::clone(&dl_tasks);
+                            let ui = Arc::clone(&dl_ui);
+                            async move {
+                                tasks
+                                    .update_progress(
                                         task_id,
-                                        cmd_mid,
-                                        chat_id,
-                                        &out_dir,
-                                        &err.to_string(),
+                                        p.downloaded,
+                                        p.total,
+                                        p.speed_bps,
+                                        p.eta_secs.map(|s| s as f64),
                                     )
                                     .await;
-                                    return;
-                                }
-                                chunks_done = chunks_done.saturating_add(1);
-                                done = done.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-                                if last_emit.elapsed() >= std::time::Duration::from_millis(500) {
-                                    let speed =
-                                        done as f64 / started.elapsed().as_secs_f64().max(0.001);
-                                    let eta = total_opt.and_then(|t| {
-                                        if speed > 1.0 && done < t {
-                                            Some((t - done) as f64 / speed)
-                                        } else {
-                                            None
-                                        }
-                                    });
-                                    prog_tasks
-                                        .update_progress(task_id, done, total_opt, speed, eta)
-                                        .await;
-                                    prog_ui.update_status(chat_id, false).await;
-                                    last_emit = Instant::now();
-                                }
+                                ui.update_status(chat_id, false).await;
                             }
-                            Ok(None) => break,
-                            Err(err) => {
-                                let clean = redact_error(&err, &task_secrets);
-                                if let Some(wait_secs) =
-                                    mltb_telegram::parse_flood_wait_secs(&clean)
-                                    && wait_secs <= 120
-                                    && transient_retries < TG_DL_MAX_TRANSIENT_RETRIES
-                                    && !cancelled.load(Ordering::Relaxed)
-                                {
-                                    transient_retries += 1;
-                                    let delay = mltb_telegram::flood_wait_delay(wait_secs);
-                                    warn!(
-                                        task_id,
-                                        attempt = transient_retries,
-                                        chunks_done,
-                                        delay_secs = delay.as_secs(),
-                                        "Telegram FloodWait during download; pausing then resuming"
-                                    );
-                                    tokio::time::sleep(delay).await;
-                                    stream = client
-                                        .iter_download(&media)
-                                        .chunk_size(TG_DL_CHUNK_BYTES)
-                                        .skip_chunks(chunks_done);
-                                    continue;
-                                }
-                                if is_transient_mtproto_error(&clean)
-                                    && transient_retries < TG_DL_MAX_TRANSIENT_RETRIES
-                                    && !cancelled.load(Ordering::Relaxed)
-                                {
-                                    transient_retries += 1;
-                                    warn!(
-                                        task_id,
-                                        attempt = transient_retries,
-                                        chunks_done,
-                                        error = %clean,
-                                        "transient MTProto drop during download; resuming from chunk offset"
-                                    );
-                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                                    stream = client
-                                        .iter_download(&media)
-                                        .chunk_size(TG_DL_CHUNK_BYTES)
-                                        .skip_chunks(chunks_done);
-                                    continue;
-                                }
-                                self.finish_error(
-                                    &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
-                                )
-                                .await;
-                                return;
-                            }
+                        },
+                    )
+                    .await
+                    {
+                        Ok((_, badge)) => (safe, badge, vec![dest]),
+                        Err(err) => {
+                            let clean = redact_error(&err, &task_secrets);
+                            self.finish_error(
+                                &message, task_id, cmd_mid, chat_id, &out_dir, &clean,
+                            )
+                            .await;
+                            return;
                         }
                     }
-                    let _ = file.flush().await;
-                    (safe, "grammers-dl".to_owned(), vec![dest])
                 }
             };
         drop(dl_permits);
@@ -1765,6 +1758,16 @@ mod tests {
         assert_eq!(truncate_error_for_telegram(s, 5), "abc");
         assert!(is_transient_mtproto_error("Connection reset by peer"));
         assert!(is_transient_mtproto_error("connection aborted"));
+    }
+
+    #[test]
+    fn bulk_slot_check_rejects_overflow_before_spawning() {
+        assert!(check_bulk_task_slots(5, 2, 10, 1, 8).is_ok());
+        assert!(check_bulk_task_slots(3, 10, 10, 0, 0).is_err());
+        let bot_err = check_bulk_task_slots(5, 8, 10, 0, 0).unwrap_err();
+        assert!(bot_err.contains("at most <code>2</code>"));
+        let user_err = check_bulk_task_slots(4, 1, 10, 6, 8).unwrap_err();
+        assert!(user_err.contains("at most <code>2</code>"));
     }
 
     #[test]

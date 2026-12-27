@@ -1,28 +1,30 @@
 //! Multi-connection parallel MTProto big-file uploader (`SaveBigFilePart`).
 //!
 //! Bypasses `grammers-client`'s single-socket / 4-worker bottleneck on files larger than
-//! 10 MiB by opening `N` dedicated `SenderPool` connections (`UPLOAD_CONNECTIONS`, default 4,
-//! max 8) sharing the active DC `auth_key`, feeding `512 KiB` parts from a 2 MiB `BufReader`
-//! pipeline, and retrying individual failed parts on `FLOOD_WAIT` or transient socket drops
-//! instead of restarting multi-GB uploads from byte 0.
+//! 10 MiB by opening `N` dedicated `SenderPool` connections (`UPLOAD_CONNECTIONS`, default `4`,
+//! max `12`) sharing the active DC `auth_key`, feeding `512 KiB` parts from a `4 MiB` `BufReader`
+//! read-ahead queue (zero-copy move on first send, disk re-read only on retry), and retrying
+//! individual failed parts on `FLOOD_WAIT` or transient socket drops instead of restarting from byte 0.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::VecDeque;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use grammers_client::media::Uploaded;
 use grammers_client::{Client, tl};
-use grammers_mtsender::{SenderPool, SenderPoolFatHandle};
-use grammers_session::storages::MemorySession;
 use grammers_session::{Session, SessionData};
 use mltb_core::BotError;
 use mltb_security::redact_error;
-use mltb_telegram::{flood_wait_delay, parse_flood_wait_secs};
+use mltb_telegram::{
+    MtprotoPoolConfig, PersistentMtprotoSockets, export_session_data, flood_wait_delay,
+    is_retryable_transfer_error, parse_flood_wait_secs, sleep_or_cancel,
+};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
@@ -35,82 +37,27 @@ pub const BIG_FILE_THRESHOLD: u64 = 10 * 1024 * 1024;
 /// Default dedicated MTProto TCP connections per big-file upload.
 pub const DEFAULT_UPLOAD_CONNECTIONS: usize = 4;
 
-/// Hard upper bound on parallel connections per upload to avoid FloodWait storms.
-pub const MAX_UPLOAD_CONNECTIONS: usize = 8;
+/// Hard upper bound on parallel connections per upload to maximize throughput without FloodWait storms.
+pub const MAX_UPLOAD_CONNECTIONS: usize = 12;
 
-/// Concurrent `SaveBigFilePart` workers pipelined per TCP connection.
-const WORKERS_PER_CONNECTION: usize = 4;
+/// Concurrent `SaveBigFilePart` workers pipelined per TCP connection (`4 * 6 = 24` inflight RPCs at default).
+const WORKERS_PER_CONNECTION: usize = 6;
 
-/// `BufReader` capacity ahead of chunking (`2 MiB`).
-const FILE_READ_BUF_BYTES: usize = 2 * 1024 * 1024;
+/// `BufReader` capacity ahead of chunking (`4 MiB`).
+const FILE_READ_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 const MAX_PART_RETRIES: usize = 4;
 const MAX_PART_FLOOD_WAIT_SECS: u64 = 120;
 
 static FILE_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Snapshot of DC endpoints & auth keys needed to spin up parallel upload sockets
-/// without mutating or subscribing to updates on the primary session.
-pub struct UploadPoolConfig {
-    pub api_id: i32,
-    pub session_data: SessionData,
-    pub connections: usize,
-}
-
-impl Clone for UploadPoolConfig {
-    fn clone(&self) -> Self {
-        Self {
-            api_id: self.api_id,
-            session_data: clone_session_data(&self.session_data),
-            connections: self.connections,
-        }
-    }
-}
-
-impl std::fmt::Debug for UploadPoolConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UploadPoolConfig")
-            .field("api_id", &self.api_id)
-            .field("home_dc", &self.session_data.home_dc)
-            .field("connections", &self.connections)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Read `UPLOAD_CONNECTIONS` from env (default `4`, clamped to `1..=8`).
-/// Setting `UPLOAD_CONNECTIONS=1` disables extra sockets and falls back to `upload_stream`.
-#[must_use]
-pub fn upload_connections_from_env() -> usize {
-    std::env::var("UPLOAD_CONNECTIONS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_UPLOAD_CONNECTIONS)
-        .clamp(1, MAX_UPLOAD_CONNECTIONS)
-}
+/// Snapshot of DC endpoints & auth keys needed to spin up parallel upload sockets.
+pub type UploadPoolConfig = MtprotoPoolConfig;
 
 /// Extract DC options (including auth keys) from an existing session into [`SessionData`]
-/// suitable for spawning isolated upload-only [`SenderPool`] sockets.
-///
-/// Returns `None` if `home_dc` has no valid 256-byte `auth_key` yet.
+/// suitable for spawning isolated upload-only `SenderPool` sockets.
 pub fn export_upload_session_data<S: Session>(session: &S) -> Option<SessionData> {
-    let home_dc = session.home_dc_id().ok()?;
-    let mut dc_options = HashMap::new();
-    for dc_id in 1..=5 {
-        if let Ok(Some(dc)) = session.dc_option(dc_id) {
-            dc_options.insert(dc_id, dc);
-        }
-    }
-    let home_has_key = dc_options
-        .get(&home_dc)
-        .is_some_and(|dc| dc.auth_key.is_some());
-    if !home_has_key {
-        return None;
-    }
-    Some(SessionData {
-        home_dc,
-        dc_options,
-        ..SessionData::default()
-    })
+    export_session_data(session)
 }
 
 /// Compute `SaveBigFilePart` `file_total_parts` (`ceil(total_bytes / 512 KiB)`) cleanly.
@@ -137,97 +84,120 @@ fn generate_file_id() -> i64 {
     if signed == 0 { 1 } else { signed }
 }
 
-fn clone_session_data(src: &SessionData) -> SessionData {
-    SessionData {
-        home_dc: src.home_dc,
-        dc_options: src.dc_options.clone(),
-        ..SessionData::default()
-    }
-}
-
-/// Return `true` when an upload chunk error warrants automatic per-part backoff & retry.
-fn is_retryable_part_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    parse_flood_wait_secs(msg).is_some()
-        || lower.contains("os error 10051")
-        || lower.contains("unreachable network")
-        || lower.contains("senderpoolrunner was dropped")
-        || lower.contains("connection reset")
-        || lower.contains("connection aborted")
-        || lower.contains("broken pipe")
-        || lower.contains("unexpected eof")
-        || lower.contains("timed out")
-}
-
-async fn sleep_or_cancel(dur: Duration, cancelled: &AtomicBool) -> bool {
-    let deadline = tokio::time::Instant::now() + dur;
-    let mut poll = tokio::time::interval(Duration::from_millis(200));
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            return false;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return true;
-        }
-        poll.tick().await;
-    }
-}
-
 struct PartChunk {
     index: i32,
+    len: usize,
     bytes: Vec<u8>,
+}
+
+/// Bounded semaphore-paced MPMC queue backed by a tiny non-async `std::sync::Mutex<VecDeque>`.
+/// Eliminates `tokio::sync::Mutex` contention across high-concurrency upload workers.
+struct BoundedChunkQueue {
+    buf: std::sync::Mutex<VecDeque<Result<PartChunk, BotError>>>,
+    closed: AtomicBool,
+    space: Semaphore,
+    data: Semaphore,
+}
+
+impl BoundedChunkQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: std::sync::Mutex::new(VecDeque::with_capacity(capacity)),
+            closed: AtomicBool::new(false),
+            space: Semaphore::new(capacity),
+            data: Semaphore::new(0),
+        }
+    }
+
+    async fn push(&self, item: Result<PartChunk, BotError>) -> bool {
+        let Ok(permit) = self.space.acquire().await else {
+            return false;
+        };
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        permit.forget();
+        if let Ok(mut guard) = self.buf.lock() {
+            guard.push_back(item);
+        }
+        self.data.add_permits(1);
+        true
+    }
+
+    async fn pop(&self) -> Option<Result<PartChunk, BotError>> {
+        loop {
+            let Ok(permit) = self.data.acquire().await else {
+                return None;
+            };
+            permit.forget();
+            let item = self.buf.lock().ok().and_then(|mut g| g.pop_front());
+            if let Some(chunk) = item {
+                self.space.add_permits(1);
+                return Some(chunk);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+        }
+    }
+
+    fn close(&self, total_workers: usize) {
+        self.closed.store(true, Ordering::Release);
+        self.space.close();
+        self.data.add_permits(total_workers + 4);
+    }
 }
 
 /// Reusable warm MTProto `SenderPool` socket pool held open across multi-part batch uploads
 /// so split parts avoid repeating TCP + MTProto handshakes between parts.
-pub struct PersistentUploadSockets {
-    handles: Vec<SenderPoolFatHandle>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-    clients: Vec<Client>,
-}
+pub struct PersistentUploadSockets(PersistentMtprotoSockets);
 
 impl PersistentUploadSockets {
-    /// Open `pool_cfg.connections` (`1..=8`) warm MTProto sockets sharing `pool_cfg.session_data`.
+    /// Open `pool_cfg.connections` (`1..=12`) warm MTProto sockets sharing `pool_cfg.session_data`.
     #[must_use]
     pub fn open(pool_cfg: &UploadPoolConfig) -> Self {
-        let conns = pool_cfg.connections.clamp(1, MAX_UPLOAD_CONNECTIONS);
-        let mut handles = Vec::with_capacity(conns);
-        let mut tasks = Vec::with_capacity(conns);
-        let mut clients = Vec::with_capacity(conns);
-        for _ in 0..conns {
-            let mem = Arc::new(MemorySession::from(clone_session_data(
-                &pool_cfg.session_data,
-            )));
-            let SenderPool {
-                runner,
-                updates: _updates,
-                handle,
-            } = SenderPool::new(mem, pool_cfg.api_id);
-            clients.push(Client::new(handle.clone()));
-            handles.push(handle);
-            tasks.push(tokio::spawn(runner.run()));
-        }
-        Self {
-            handles,
-            tasks,
-            clients,
-        }
+        Self(PersistentMtprotoSockets::open_with_max(
+            pool_cfg,
+            MAX_UPLOAD_CONNECTIONS,
+        ))
     }
 
     /// Borrow the active pooled `Client` handles.
     #[must_use]
     pub fn clients(&self) -> &[Client] {
-        &self.clients
+        self.0.clients()
     }
 
     /// Gracefully close all pooled MTProto connections and await their runner tasks.
     pub async fn shutdown(self) {
-        shutdown_pools(self.handles, self.tasks).await;
+        self.0.shutdown().await;
     }
 }
 
+/// Read exact `[index * 512 KiB .. +len]` bytes from `path` only when a rare chunk retry happens.
+async fn read_part_from_disk(
+    path: &Path,
+    part_index: i32,
+    len: usize,
+) -> Result<Vec<u8>, BotError> {
+    let offset = u64::try_from(part_index)
+        .unwrap_or(0)
+        .saturating_mul(u64::try_from(MAX_CHUNK_SIZE).unwrap_or(524_288));
+    let mut file = File::open(path)
+        .await
+        .map_err(|e| BotError::Upload(format!("cannot reopen file for part retry: {e}")))?;
+    file.seek(SeekFrom::Start(offset))
+        .await
+        .map_err(|e| BotError::Upload(format!("cannot seek file for part retry: {e}")))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)
+        .await
+        .map_err(|e| BotError::Upload(format!("part retry disk read failed: {e}")))?;
+    Ok(buf)
+}
+
 /// Upload `path` (`total_bytes > 10 MiB`) across `pool_cfg.connections` dedicated MTProto
-/// connections with a 2 MiB `BufReader` read-ahead pipeline and per-part FloodWait/drop retries.
+/// connections with a `4 MiB` `BufReader` read-ahead pipeline and per-part FloodWait/drop retries.
 #[allow(clippy::too_many_arguments)]
 pub async fn upload_big_file_parallel(
     pool_cfg: &UploadPoolConfig,
@@ -291,20 +261,22 @@ pub async fn upload_big_file_with_sockets(
         workers = total_workers,
         total_parts,
         total_bytes,
-        "starting parallel multi-socket SaveBigFilePart upload"
+        "starting high-throughput multi-socket SaveBigFilePart upload"
     );
 
     let file = File::open(path)
         .await
         .map_err(|e| BotError::Upload(format!("cannot open file: {e}")))?;
 
-    let queue_cap = (total_workers * 2).max(8);
-    let (tx, rx) = mpsc::channel::<Result<PartChunk, BotError>>(queue_cap);
-    let rx = Arc::new(Mutex::new(rx));
+    let queue_cap = (total_workers * 2).max(16);
+    let queue = Arc::new(BoundedChunkQueue::new(queue_cap));
 
     // Sequential disk reader feeding exact 512 KiB slices directly without extra zero-fill/copies.
+    // Spawned inside a `JoinSet` so external future `.abort()` drops the reader immediately too.
     let reader_cancel = Arc::clone(cancelled);
-    let reader_handle = tokio::spawn(async move {
+    let reader_queue = Arc::clone(&queue);
+    let mut reader_set = JoinSet::new();
+    reader_set.spawn(async move {
         let mut reader = BufReader::with_capacity(FILE_READ_BUF_BYTES, file);
         let mut part_idx: i32 = 0;
         loop {
@@ -317,9 +289,10 @@ pub async fn upload_big_file_with_sockets(
                     Ok(0) => break,
                     Ok(_) => {}
                     Err(e) => {
-                        let _ = tx
-                            .send(Err(BotError::Upload(format!("file read failed: {e}"))))
+                        let _ = reader_queue
+                            .push(Err(BotError::Upload(format!("file read failed: {e}"))))
                             .await;
+                        reader_queue.close(total_workers);
                         return;
                     }
                 }
@@ -328,56 +301,65 @@ pub async fn upload_big_file_with_sockets(
                 break;
             }
             let is_last = chunk_buf.len() < MAX_CHUNK_SIZE;
+            let len = chunk_buf.len();
             let chunk = PartChunk {
                 index: part_idx,
+                len,
                 bytes: chunk_buf,
             };
             part_idx = part_idx.saturating_add(1);
-            if tx.send(Ok(chunk)).await.is_err() {
+            if !reader_queue.push(Ok(chunk)).await {
                 break;
             }
             if is_last {
                 break;
             }
         }
+        reader_queue.close(total_workers);
     });
 
+    let path_shared: Arc<PathBuf> = Arc::new(path.to_path_buf());
     let mut worker_set = JoinSet::new();
     for worker_idx in 0..total_workers {
         let client = clients[worker_idx % conns].clone();
-        let rx_shared = Arc::clone(&rx);
+        let worker_queue = Arc::clone(&queue);
         let worker_cancel = Arc::clone(cancelled);
         let counter_ref = Arc::clone(&counter);
         let worker_secrets = secrets.to_vec();
+        let worker_path = Arc::clone(&path_shared);
         worker_set.spawn(async move {
             loop {
                 if worker_cancel.load(Ordering::Relaxed) {
                     return Err(BotError::Upload("Stopped by User!".into()));
                 }
-                let next_item = {
-                    let mut guard = rx_shared.lock().await;
-                    guard.recv().await
-                };
-                let Some(chunk_res) = next_item else {
+                let Some(chunk_res) = worker_queue.pop().await else {
                     return Ok(());
                 };
                 let chunk = chunk_res?;
-                let chunk_len = u64::try_from(chunk.bytes.len()).unwrap_or(0);
+                let part_index = chunk.index;
+                let part_len = chunk.len;
+                let chunk_len_u64 = u64::try_from(part_len).unwrap_or(0);
+                // Move initial 512 KiB buffer zero-copy; only re-read from disk on rare retries.
+                let mut payload_opt = Some(chunk.bytes);
 
                 let mut attempt = 0usize;
                 loop {
                     if worker_cancel.load(Ordering::Relaxed) {
                         return Err(BotError::Upload("Stopped by User!".into()));
                     }
+                    let bytes = match payload_opt.take() {
+                        Some(b) => b,
+                        None => read_part_from_disk(&worker_path, part_index, part_len).await?,
+                    };
                     let req = tl::functions::upload::SaveBigFilePart {
                         file_id,
-                        file_part: chunk.index,
+                        file_part: part_index,
                         file_total_parts: total_parts,
-                        bytes: chunk.bytes.clone(),
+                        bytes,
                     };
                     match client.invoke(&req).await {
                         Ok(true) => {
-                            counter_ref.fetch_add(chunk_len, Ordering::Relaxed);
+                            counter_ref.fetch_add(chunk_len_u64, Ordering::Relaxed);
                             break;
                         }
                         Ok(false) => {
@@ -393,10 +375,9 @@ pub async fn upload_big_file_with_sockets(
                         }
                         Err(err) => {
                             let clean = redact_error(&err, &worker_secrets);
-                            if attempt >= MAX_PART_RETRIES || !is_retryable_part_error(&clean) {
+                            if attempt >= MAX_PART_RETRIES || !is_retryable_transfer_error(&clean) {
                                 return Err(BotError::Upload(format!(
-                                    "MTProto part {} upload failed: {clean}",
-                                    chunk.index
+                                    "MTProto part {part_index} upload failed: {clean}"
                                 )));
                             }
                             let delay = if let Some(wait_secs) = parse_flood_wait_secs(&clean)
@@ -408,7 +389,7 @@ pub async fn upload_big_file_with_sockets(
                             };
                             attempt += 1;
                             warn!(
-                                part = chunk.index,
+                                part = part_index,
                                 attempt,
                                 delay_secs = delay.as_secs(),
                                 error = %clean,
@@ -443,8 +424,8 @@ pub async fn upload_big_file_with_sockets(
         }
     }
 
-    reader_handle.abort();
-    let _ = reader_handle.await;
+    queue.close(total_workers);
+    reader_set.shutdown().await;
 
     if let Some(err) = worker_err {
         return Err(err);
@@ -461,18 +442,6 @@ pub async fn upload_big_file_with_sockets(
         }
         .into(),
     })
-}
-
-async fn shutdown_pools(
-    handles: Vec<SenderPoolFatHandle>,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
-) {
-    for h in handles {
-        h.quit();
-    }
-    for t in tasks {
-        let _ = t.await;
-    }
 }
 
 #[cfg(test)]
@@ -493,39 +462,32 @@ mod tests {
         assert_eq!(compute_total_parts(4_194_304_000).unwrap(), 8000);
     }
 
-    #[test]
-    fn exports_upload_session_data_only_with_auth_key() {
-        let empty = MemorySession::default();
-        assert!(export_upload_session_data(&empty).is_none());
-
-        let mut data = SessionData {
-            home_dc: 5,
-            ..SessionData::default()
-        };
-        let mut key = [0u8; 256];
-        key[0] = 7;
-        data.dc_options.insert(
-            5,
-            DcOption {
-                id: 5,
-                ipv4: "91.108.56.104:443".parse().unwrap(),
-                ipv6: "[2001:b28:f23f:f005::a]:443".parse().unwrap(),
-                auth_key: Some(key),
-            },
+    #[tokio::test]
+    async fn bounded_chunk_queue_preserves_order_and_closes_cleanly() {
+        let q = Arc::new(BoundedChunkQueue::new(4));
+        assert!(
+            q.push(Ok(PartChunk {
+                index: 0,
+                len: 3,
+                bytes: vec![1, 2, 3],
+            }))
+            .await
         );
-        let ready = MemorySession::from(data);
-        let exported = export_upload_session_data(&ready).unwrap();
-        assert_eq!(exported.home_dc, 5);
-        assert_eq!(exported.dc_options.get(&5).unwrap().auth_key, Some(key));
-    }
+        assert!(
+            q.push(Ok(PartChunk {
+                index: 1,
+                len: 2,
+                bytes: vec![4, 5],
+            }))
+            .await
+        );
+        q.close(2);
 
-    #[test]
-    fn retryable_part_error_classification() {
-        assert!(is_retryable_part_error("rpc 420 FLOOD_WAIT_15"));
-        assert!(is_retryable_part_error("Connection reset by peer"));
-        assert!(is_retryable_part_error("operation timed out"));
-        assert!(!is_retryable_part_error("FILE_PARTS_INVALID"));
-        assert!(!is_retryable_part_error("AUTH_KEY_UNREGISTERED"));
+        let a = q.pop().await.unwrap().unwrap();
+        let b = q.pop().await.unwrap().unwrap();
+        assert_eq!((a.index, a.bytes), (0, vec![1, 2, 3]));
+        assert_eq!((b.index, b.bytes), (1, vec![4, 5]));
+        assert!(q.pop().await.is_none());
     }
 
     #[tokio::test]
@@ -546,10 +508,10 @@ mod tests {
         let cfg = UploadPoolConfig {
             api_id: 12345,
             session_data: data,
-            connections: 6,
+            connections: 10,
         };
         let sockets = PersistentUploadSockets::open(&cfg);
-        assert_eq!(sockets.clients().len(), 6);
+        assert_eq!(sockets.clients().len(), 10);
         sockets.shutdown().await;
     }
 }
