@@ -125,7 +125,7 @@ where
             &mut on_progress,
         )
         .await?;
-        return Ok((bytes, format!("grammers-dl ({conns}x)")));
+        return Ok((bytes, format!("Cloud ({conns}x)")));
     }
 
     let bytes = download_single_stream(
@@ -138,7 +138,7 @@ where
         &mut on_progress,
     )
     .await?;
-    Ok((bytes, "grammers-dl".to_owned()))
+    Ok((bytes, "Cloud".to_owned()))
 }
 
 /// Ensure the file's target DC has a cached `auth_key` inside `session` by performing a single

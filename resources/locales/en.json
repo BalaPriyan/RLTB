@@ -60,7 +60,7 @@
     "bulk_empty": "No valid links found. Reply to a list of links or a <code>.txt</code> file with <code>/leech -b [start:end]</code>.",
     "bulk_queued": "📦 Queued <b>{count}</b> task(s). Track progress in /status.",
     "bulk_dump_suffix": "",
-    "summary": "<b>{name}</b>\n<b>Size:</b> {size}\n<b>Files:</b> {files}\n<b>Sent to:</b> {sent_to}{warn_line}",
+    "summary": "<b>{name}</b>\n<b>Size:</b> {size} · <b>Files:</b> {files}\n<b>Time:</b> {total_time} <i>(DL: {dl_time} · UL: {ul_time})</i>\n<b>Sent to:</b> {sent_to}{warn_line}",
     "sent_both": "Your DM",
     "sent_dump_only": "Could not deliver to your DM (start or unblock me in DM)",
     "sent_dm": "Your DM",
@@ -74,7 +74,7 @@
     "unknown_peer": "❌ Cannot send to this chat."
   },
   "start": {
-    "authorized": "Hey {first_name},\n\nSend a link or file and I'll deliver it straight to your DM.\nUse /help{suffix} to view commands.",
+    "authorized": "<b>Welcome, {first_name}!</b>\n\nSend me a link or reply to a file with <code>/leech{suffix}</code> and I'll deliver it privately to your DM.\n\n<b>Quick Start</b>\n• <code>/leech{suffix} &lt;link&gt;</code> — Download any file or torrent\n• <code>/ytdl{suffix} &lt;url&gt;</code> — Download video or audio\n• <code>/status{suffix}</code> — Check active downloads\n• <code>/usetting{suffix}</code> — Personal preferences\n• <code>/help{suffix}</code> — Full command guide",
     "unauthorized": "<b>{app_name}</b>\n\n⚠️ You are not authorized to use this bot.",
     "default_name": "there"
   },
@@ -84,11 +84,11 @@
     "unknown": "Unknown command: <code>{cmd}</code>\nSend /help{suffix} to view all commands."
   },
   "help_details": {
-    "start": "<b>/start{suffix}</b> — Welcome message\n\nShows quick links and checks your access.",
+    "start": "<b>/start{suffix}</b> — Welcome &amp; quick guide\n\n<i>Private chat only.</i> Shows quick-start instructions and checks your access.",
     "help": "<b>/help{suffix}</b> — Command help\n\n• <code>/help{suffix}</code> — Browse commands\n• <code>/help{suffix} &lt;cmd&gt;</code> — Details for one command",
     "ping": "<b>/ping{suffix}</b> — Check response time\n\nMeasures round-trip bot latency in ms.",
     "id": "<b>/id{suffix}</b> — Show Telegram IDs\n\nDisplays your User ID, Chat ID, and Message ID (or replied message ID).",
-    "echo": "<b>/echo{suffix}</b> — Repeat text\n\n• <code>/echo{suffix} &lt;text&gt;</code>\n• Reply to a message with <code>/echo{suffix}</code>",
+    "echo": "<b>/echo{suffix}</b> — Repeat text\n\n<i>Admin only.</i> <code>/echo{suffix} &lt;text&gt;</code> or reply to a message.",
     "uptime": "<b>/uptime{suffix}</b> — Bot uptime\n\nShows how long the bot has been online.",
     "ytdl": "<b>/ytdl{suffix}</b> (<code>/yt{suffix}</code>, <code>/y{suffix}</code>) — Download video or audio\n\n• <code>/ytdl{suffix} &lt;url&gt;</code>\n• Reply to a link with <code>/ytdl{suffix}</code>\n\nPick video quality, MP3/audio format, or playlist preset (120s timeout). Delivered to your DM.",
     "status": "<b>/status{suffix}</b> — Active tasks\n\n• <code>/status{suffix}</code> — All active tasks\n• <code>/status{suffix} me</code> — Your tasks only\n• <code>/status{suffix} &lt;user_id&gt;</code> — User's tasks\n\nIncludes pagination, filters, refresh, and cancel buttons.",
@@ -189,7 +189,7 @@
     "playlist_empty": "No downloadable entries in playlist.",
     "worker_exited": "download worker exited unexpectedly",
     "upload_caption": "{title}\nSize: {size}  ·  Format: {format}",
-    "done": "<b>{title}</b>\n<b>Size:</b> {size}\n<b>Format:</b> <code>{format}</code>\n<b>Files:</b> 1",
+    "done": "<b>{title}</b>\n<b>Size:</b> {size} · <b>Format:</b> <code>{format}</code>\n<b>Time:</b> {total_time} <i>(DL: {dl_time} · UL: {ul_time})</i>",
     "toast_expired": "Session expired.",
     "toast_forbidden": "This menu belongs to another user.",
     "toast_cancelled": "Cancelled.",

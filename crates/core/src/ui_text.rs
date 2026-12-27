@@ -145,7 +145,7 @@ mod tests {
         );
         assert_eq!(
             rendered,
-            "Hey Balap,\n\nSend a link or file and I'll deliver it straight to your DM.\nUse /help to view commands."
+            "<b>Welcome, Balap!</b>\n\nSend me a link or reply to a file with <code>/leech</code> and I'll deliver it privately to your DM.\n\n<b>Quick Start</b>\n• <code>/leech &lt;link&gt;</code> — Download any file or torrent\n• <code>/ytdl &lt;url&gt;</code> — Download video or audio\n• <code>/status</code> — Check active downloads\n• <code>/usetting</code> — Personal preferences\n• <code>/help</code> — Full command guide"
         );
     }
 

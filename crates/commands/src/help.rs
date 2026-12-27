@@ -30,7 +30,7 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         aliases: &[],
         args: "",
         owner_only: false,
-        summary: "Welcome message & bot status",
+        summary: "Welcome & quick guide (DM only)",
     },
     CommandHelpMeta {
         name: "help",
@@ -44,7 +44,7 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         aliases: &[],
         args: "",
         owner_only: false,
-        summary: "Measure MTProto round-trip latency",
+        summary: "Check bot response time",
     },
     CommandHelpMeta {
         name: "id",
@@ -57,7 +57,7 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         name: "echo",
         aliases: &[],
         args: " <text>",
-        owner_only: false,
+        owner_only: true,
         summary: "Reply with text or replied message",
     },
     CommandHelpMeta {
@@ -128,7 +128,7 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         aliases: &[],
         args: "",
         owner_only: false,
-        summary: "Host CPU, RAM, disk & tool versions",
+        summary: "System CPU, RAM, disk & bandwidth",
     },
     CommandHelpMeta {
         name: "imdb",
@@ -219,7 +219,7 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         aliases: &["l"],
         args: " <url> [-n name] [-c conns]",
         owner_only: false,
-        summary: "Direct HTTPS leech (rust-http)",
+        summary: "Download links & files to your DM",
     },
 ];
 

@@ -86,7 +86,7 @@ pub(crate) struct UploadRunOutcome {
     pub dm_copy_err: Option<String>,
 }
 
-/// Determine the `/status` `Tool:` badge (`"grammers (user)"` when any item routes via user session).
+/// Determine the `/status` `Tool:` badge (`"Cloud+"` when any item routes via user session).
 #[must_use]
 pub(crate) fn select_upload_tool_label(
     items: &[PreparedUploadItem],
@@ -102,11 +102,7 @@ pub(crate) fn select_upload_tool_label(
             hybrid.bot_dump_peer.is_some(),
         )
     });
-    if uses_user {
-        "grammers (user)"
-    } else {
-        "grammers"
-    }
+    if uses_user { "Cloud+" } else { "Cloud" }
 }
 
 /// Build [`HybridUploadContext`] and run single-file or album uploads across `items`,

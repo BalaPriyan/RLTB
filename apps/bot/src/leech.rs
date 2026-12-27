@@ -149,11 +149,11 @@ enum LeechBackend {
 impl LeechBackend {
     fn tool_name(self) -> &'static str {
         match self {
-            Self::Http => "rust-http",
-            Self::TorrentUrl | Self::TorrentFile => "librqbit",
-            Self::Ftp => "rust-ftp",
-            Self::Sftp => "rust-sftp",
-            Self::TelegramMedia => "grammers",
+            Self::Http => "Core",
+            Self::TorrentUrl | Self::TorrentFile => "Swarm",
+            Self::Ftp => "Vault",
+            Self::Sftp => "Tunnel",
+            Self::TelegramMedia => "Cloud",
         }
     }
 }
@@ -353,18 +353,18 @@ fn check_bulk_task_slots(
 
 fn parallel_dl_tool_label(conns: usize) -> &'static str {
     match conns {
-        2 => "grammers-dl (2x)",
-        3 => "grammers-dl (3x)",
-        4 => "grammers-dl (4x)",
-        5 => "grammers-dl (5x)",
-        6 => "grammers-dl (6x)",
-        7 => "grammers-dl (7x)",
-        8 => "grammers-dl (8x)",
-        9 => "grammers-dl (9x)",
-        10 => "grammers-dl (10x)",
-        11 => "grammers-dl (11x)",
-        12 => "grammers-dl (12x)",
-        _ => "grammers-dl",
+        2 => "Cloud (2x)",
+        3 => "Cloud (3x)",
+        4 => "Cloud (4x)",
+        5 => "Cloud (5x)",
+        6 => "Cloud (6x)",
+        7 => "Cloud (7x)",
+        8 => "Cloud (8x)",
+        9 => "Cloud (9x)",
+        10 => "Cloud (10x)",
+        11 => "Cloud (11x)",
+        12 => "Cloud (12x)",
+        _ => "Cloud",
     }
 }
 
@@ -962,6 +962,8 @@ impl LeechManager {
         let prog_tasks = Arc::clone(&self.status_ui.tasks);
         let prog_ui = Arc::clone(&self.status_ui);
         let mut html_warning = false;
+        let task_started = Instant::now();
+        let dl_started = Instant::now();
 
         let (display_root_name, engine_badge, downloaded_files): (String, String, Vec<PathBuf>) =
             match backend {
@@ -1079,9 +1081,9 @@ impl LeechManager {
                                 }
                             };
                             let label = if resolved.host_label == "direct" {
-                                format!("rust-http ({mode_s})")
+                                format!("Core ({mode_s})")
                             } else {
-                                format!("rust-http/{} ({mode_s})", resolved.host_label)
+                                format!("Core/{} ({mode_s})", resolved.host_label)
                             };
                             (d.file_name, label, vec![d.path])
                         }
@@ -1154,7 +1156,7 @@ impl LeechManager {
                         )
                         .await
                     {
-                        Ok(d) => (d.name, "librqbit".to_owned(), d.files),
+                        Ok(d) => (d.name, "Swarm".to_owned(), d.files),
                         Err(err) => {
                             let clean = redact_error(&err, &task_secrets);
                             self.finish_error(
@@ -1220,7 +1222,7 @@ impl LeechManager {
                     )
                     .await
                     {
-                        Ok(d) => (d.file_name, "rust-ftp".to_owned(), vec![d.path]),
+                        Ok(d) => (d.file_name, "Vault".to_owned(), vec![d.path]),
                         Err(err) => {
                             let clean = redact_error(&err, &task_secrets);
                             self.finish_error(
@@ -1286,7 +1288,7 @@ impl LeechManager {
                     )
                     .await
                     {
-                        Ok(d) => (d.file_name, "rust-sftp".to_owned(), vec![d.path]),
+                        Ok(d) => (d.file_name, "Tunnel".to_owned(), vec![d.path]),
                         Err(err) => {
                             let clean = redact_error(&err, &task_secrets);
                             self.finish_error(
@@ -1375,6 +1377,7 @@ impl LeechManager {
                 }
             };
         drop(dl_permits);
+        let dl_secs = dl_started.elapsed().as_secs();
 
         let allowed_files: Vec<PathBuf> = downloaded_files
             .into_iter()
@@ -1409,7 +1412,7 @@ impl LeechManager {
                     .tasks
                     .set_status(task_id, TaskStatus::Split, true)
                     .await;
-                self.status_ui.tasks.set_tool(task_id, "rust-split").await;
+                self.status_ui.tasks.set_tool(task_id, "Split").await;
                 self.status_ui.update_status(chat_id, true).await;
             }
             let sp_tasks = Arc::clone(&self.status_ui.tasks);
@@ -1560,6 +1563,7 @@ impl LeechManager {
             });
         }
         let _ = peer_ref;
+        let up_started = Instant::now();
         let UploadRunOutcome {
             uploaded_bytes,
             first_dump_msg_id: _,
@@ -1585,6 +1589,8 @@ impl LeechManager {
             has_user_session,
         )
         .await;
+        let ul_secs = up_started.elapsed().as_secs();
+        let total_secs = task_started.elapsed().as_secs();
 
         info!(
             gid = %gid,
@@ -1626,12 +1632,18 @@ impl LeechManager {
                 };
                 let size_s = format_bytes(uploaded_bytes);
                 let files_s = total_parts.to_string();
+                let dl_time = mltb_commands::format_duration(dl_secs);
+                let ul_time = mltb_commands::format_duration(ul_secs);
+                let total_time = mltb_commands::format_duration(total_secs);
                 let text = ui().render(
                     "leech.summary",
                     &[
                         ("name", &escape_html(&display_name)),
                         ("size", &size_s),
                         ("files", &files_s),
+                        ("total_time", &total_time),
+                        ("dl_time", &dl_time),
+                        ("ul_time", &ul_time),
                         ("sent_to", sent_to),
                         ("warn_line", warn_line),
                     ],

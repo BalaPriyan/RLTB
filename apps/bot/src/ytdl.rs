@@ -766,7 +766,7 @@ impl YtdlManager {
             chat_id,
             session.owner_user_id,
             title.clone(),
-            "rdlp",
+            "Stream",
             initial_status,
             Arc::clone(&cancelled),
         );
@@ -869,6 +869,8 @@ impl YtdlManager {
         };
 
         info!(gid = %gid, qual = %qual, title = %title, "starting rdlp download");
+        let task_started = Instant::now();
+        let dl_started = Instant::now();
         let (dl_tx, dl_rx) = tokio::sync::oneshot::channel();
         let dl_client = self.rdlp.clone();
         let dl_qual = qual.clone();
@@ -938,6 +940,7 @@ impl YtdlManager {
         };
 
         drop(dl_permits);
+        let dl_secs = dl_started.elapsed().as_secs();
 
         if cancelled.load(Ordering::Relaxed) {
             self.finish_error(
@@ -986,7 +989,7 @@ impl YtdlManager {
                 .tasks
                 .set_status(task_id, TaskStatus::Split, true)
                 .await;
-            self.status_ui.tasks.set_tool(task_id, "rust-split").await;
+            self.status_ui.tasks.set_tool(task_id, "Split").await;
             self.status_ui.update_status(chat_id, true).await;
         }
         let sp_tasks = Arc::clone(&self.status_ui.tasks);
@@ -1172,6 +1175,7 @@ impl YtdlManager {
             });
         }
 
+        let up_started = Instant::now();
         let UploadRunOutcome {
             uploaded_bytes,
             first_dump_msg_id: _,
@@ -1197,6 +1201,8 @@ impl YtdlManager {
             has_user_session,
         )
         .await;
+        let ul_secs = up_started.elapsed().as_secs();
+        let total_secs = task_started.elapsed().as_secs();
 
         let preserve_for_restart = upload_err.is_some() && self.status_ui.tasks.is_shutting_down();
         if !preserve_for_restart {
@@ -1222,6 +1228,9 @@ impl YtdlManager {
                     (true, true) => tpl.get("leech.sent_dump_only"),
                     (false, _) => tpl.get("leech.sent_dm"),
                 };
+                let dl_time = mltb_commands::format_duration(dl_secs);
+                let ul_time = mltb_commands::format_duration(ul_secs);
+                let total_time = mltb_commands::format_duration(total_secs);
                 let text = format!(
                     "{}\n<b>Sent to:</b> {sent_to}",
                     tpl.render(
@@ -1230,6 +1239,9 @@ impl YtdlManager {
                             ("title", &safe_title),
                             ("size", &final_size),
                             ("format", &safe_qual),
+                            ("total_time", &total_time),
+                            ("dl_time", &dl_time),
+                            ("ul_time", &ul_time),
                         ],
                     )
                 );

@@ -58,6 +58,8 @@ pub async fn dispatch_message<T: ReplyTarget>(
     );
 
     match cmd.name {
+        // `/start` works only in private DM so groups stay clean.
+        START if msg.chat.id <= 0 => Ok(()),
         START => help::handle_start(target, ctx, msg, authorized).await,
         ID => help::handle_id(target, msg).await,
         HELP | PING | ECHO | UPTIME if !authorized => {
@@ -71,6 +73,10 @@ pub async fn dispatch_message<T: ReplyTarget>(
                 "{}",
                 mltb_core::ui().get("common.unauthorized_command")
             )?;
+            Ok(())
+        }
+        ECHO if !ctx.access.can_admin(user_id) => {
+            reply_text!(target, "{}", mltb_core::ui().get("common.owner_only"))?;
             Ok(())
         }
         HELP => help::handle_help(target, ctx).await,
@@ -205,7 +211,7 @@ mod tests {
         assert_eq!(calls.replies.len(), 1);
         assert_eq!(
             calls.replies[0].0,
-            "Hey Alice,\n\nSend a link or file and I'll deliver it straight to your DM.\nUse /help to view commands."
+            "<b>Welcome, Alice!</b>\n\nSend me a link or reply to a file with <code>/leech</code> and I'll deliver it privately to your DM.\n\n<b>Quick Start</b>\n• <code>/leech &lt;link&gt;</code> — Download any file or torrent\n• <code>/ytdl &lt;url&gt;</code> — Download video or audio\n• <code>/status</code> — Check active downloads\n• <code>/usetting</code> — Personal preferences\n• <code>/help</code> — Full command guide"
         );
         assert_eq!(calls.replies[0].1.len(), 1);
         assert_eq!(calls.replies[0].1[0].len(), 2);
@@ -234,9 +240,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_is_ignored_in_groups_and_echo_requires_admin() {
+        let target = MockTarget::default();
+        let ctx = make_ctx(1, "");
+
+        dispatch_message(&target, &ctx, &make_msg(1, -1001, 50, "/start"))
+            .await
+            .unwrap();
+        assert!(target.calls.lock().unwrap().replies.is_empty());
+
+        let mut auth_ctx = ctx.clone();
+        auth_ctx.access.authorized_chats.insert(-1001);
+        dispatch_message(&target, &auth_ctx, &make_msg(99, -1001, 51, "/echo hi"))
+            .await
+            .unwrap();
+        assert_eq!(target.calls.lock().unwrap().replies.len(), 1);
+        assert!(
+            target.calls.lock().unwrap().replies[0]
+                .0
+                .contains("admins only")
+        );
+    }
+
+    #[tokio::test]
     async fn echo_replies_with_args_or_replied_message() {
         let target = MockTarget::default();
-        let ctx = make_ctx(0, "");
+        let ctx = make_ctx(1, "");
 
         dispatch_message(&target, &ctx, &make_msg(1, 100, 12, "/echo <hi & bye>"))
             .await
