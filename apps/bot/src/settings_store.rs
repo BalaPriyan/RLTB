@@ -69,6 +69,44 @@ fn is_bool_bot_var(key: &str) -> bool {
     )
 }
 
+/// Ordered allowlist of user-editable `/usetting` keys (never includes `LEECH_DUMP_CHAT`).
+const USER_VAR_KEYS: &[&str] = &[
+    "AS_DOCUMENT",
+    "EQUAL_SPLITS",
+    "SPLIT_EXT_SUFFIX",
+    "MEDIA_GROUP",
+    "LEECH_FILENAME_PREFIX",
+    "LEECH_CAPTION",
+    "LEECH_SPLIT_SIZE",
+    "EXCLUDED_EXTENSIONS",
+    "INCLUDED_EXTENSIONS",
+    "NAME_SUBSTITUTE",
+];
+
+/// Maximum allowed character count for free-text user setting fields.
+const MAX_USER_SETTING_CHARS: usize = 512;
+
+fn validate_user_text_len(label: &str, val: &str) -> Result<(), String> {
+    if val != "-" && val.chars().count() > MAX_USER_SETTING_CHARS {
+        return Err(format!(
+            "{label} must be at most {MAX_USER_SETTING_CHARS} characters."
+        ));
+    }
+    Ok(())
+}
+
+fn truncate_alert(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Validate a private filename before saving locally or inside MongoDB `settings.files`.
 #[must_use]
 pub fn sanitize_private_filename(raw: &str) -> Option<String> {
@@ -1199,6 +1237,7 @@ impl SettingsStore {
                 v.map_or_else(|| "default".to_owned(), |b| b.to_string())
             }
             "LEECH_FILENAME_PREFIX" => {
+                validate_user_text_len("Prefix", val)?;
                 entry.leech_filename_prefix = opt_string(val);
                 entry
                     .leech_filename_prefix
@@ -1206,6 +1245,7 @@ impl SettingsStore {
                     .unwrap_or_else(|| "default".to_owned())
             }
             "LEECH_CAPTION" => {
+                validate_user_text_len("Caption", val)?;
                 entry.leech_caption = opt_string(val);
                 entry
                     .leech_caption
@@ -1264,6 +1304,7 @@ impl SettingsStore {
                 }
             }
             "NAME_SUBSTITUTE" => {
+                validate_user_text_len("Name substitute", val)?;
                 entry.name_substitute = opt_string(val);
                 entry
                     .name_substitute
@@ -1271,6 +1312,7 @@ impl SettingsStore {
                     .unwrap_or_else(|| "default".to_owned())
             }
             "EXCLUDED_EXTENSIONS" => {
+                validate_user_text_len("Excluded extensions", val)?;
                 entry.excluded_extensions = opt_string(val);
                 entry
                     .excluded_extensions
@@ -1278,13 +1320,14 @@ impl SettingsStore {
                     .unwrap_or_else(|| "default".to_owned())
             }
             "INCLUDED_EXTENSIONS" => {
+                validate_user_text_len("Included extensions", val)?;
                 entry.included_extensions = opt_string(val);
                 entry
                     .included_extensions
                     .clone()
                     .unwrap_or_else(|| "default".to_owned())
             }
-            _ => return Err(format!("Unknown user setting: {key}")),
+            _ => return Err(format!("Unknown user setting: {}", escape_html(key))),
         };
         let cloned = entry.clone();
         drop(users);
@@ -1404,7 +1447,7 @@ impl SettingsStore {
             "Offline"
         };
         let text = format!(
-            "<b>Bot Settings</b>\n<b>Storage:</b> <code>{db_status}</code>\n<i>Changes apply live. Credentials are locked.</i>"
+            "<b>Bot Settings</b>\n<b>Storage:</b> <code>{db_status}</code>\n<i>Live config · credentials locked</i>"
         );
         let mut bm = ButtonMaker::new();
         bm.data_button("Config Variables", "bs:var:0:edit", ButtonPosition::Body);
@@ -1501,7 +1544,8 @@ impl SettingsStore {
             .map(|e| format!("\n\n✕ {}", escape_html(e)))
             .unwrap_or_default();
         let text = format!(
-            "<b>{key}</b>\n<b>Current:</b> <code>{display}</code>{extra_hint}{err_line}\n\n<i>Send a new value or </i><code>-</code><i> for default. (60s)</i>"
+            "<b>{}</b>\n<b>Current:</b> <code>{display}</code>{extra_hint}{err_line}\n\n<i>Send a new value or </i><code>-</code><i> for default (60s).</i>",
+            escape_html(key)
         );
         let mut bm = ButtonMaker::new();
         if is_bool_bot_var(key) {
@@ -1615,15 +1659,19 @@ impl SettingsStore {
             .unwrap_or(&g.name_substitute);
 
         let text = format!(
-            "<b>Settings</b>\n<i>Tap a button to customize. Send </i><code>-</code><i> to reset.</i>\n\n\
-<b>As Document:</b> <code>{eff_doc}</code> | <b>Equal Splits:</b> <code>{eff_eq}</code>\n\
-<b>Ext Suffix:</b> <code>{eff_ext}</code> | <b>Media Group:</b> <code>{eff_mg}</code>\n\
-<b>Split Size:</b> <code>{split_label}</code> | <b>Thumbnail:</b> <code>{}</code>\n\
+            "<b>Settings</b>\n<i>Tap to customize · send </i><code>-</code><i> to reset</i>\n\n\
+<b>Mode:</b> <code>{}</code> · <b>Equal Splits:</b> <code>{}</code>\n\
+<b>Ext Suffix:</b> <code>{}</code> · <b>Media Group:</b> <code>{}</code>\n\
+<b>Split Size:</b> <code>{split_label}</code> · <b>Thumbnail:</b> <code>{}</code>\n\
 <b>Prefix:</b> <code>{}</code>\n\
 <b>Caption:</b> <code>{}</code>\n\
-<b>Excluded Ext:</b> <code>{}</code>\n\
-<b>Included Ext:</b> <code>{}</code>\n\
-<b>Name Substitute:</b> <code>{}</code>",
+<b>Excluded:</b> <code>{}</code>\n\
+<b>Included:</b> <code>{}</code>\n\
+<b>Rename:</b> <code>{}</code>",
+            if eff_doc { "Document" } else { "Media" },
+            on_off(eff_eq),
+            on_off(eff_ext),
+            on_off(eff_mg),
             if has_thumb { "Custom" } else { "None" },
             escape_html(empty_or(eff_prefix, "None")),
             escape_html(empty_or(eff_caption, "Default")),
@@ -1746,14 +1794,23 @@ impl SettingsStore {
             }
             "vw" => {
                 let key = parts.get(2).copied().unwrap_or("");
+                if !BOT_VAR_KEYS.contains(&key) {
+                    let _ = query.answer().alert("Unknown setting.").send().await;
+                    return;
+                }
                 let g = self.global.read().await;
                 let val = Self::get_bot_var_value(&g, key).unwrap_or_default();
                 drop(g);
-                let msg = format!("{key} = {}", empty_or(&val, "(empty)"));
+                let msg = truncate_alert(&format!("{key} = {}", empty_or(&val, "(empty)")), 190);
                 let _ = query.answer().alert(&msg).send().await;
             }
             "ed" => {
-                let key = parts.get(2).copied().unwrap_or("").to_owned();
+                let key = parts.get(2).copied().unwrap_or("");
+                if !BOT_VAR_KEYS.contains(&key) {
+                    let _ = query.answer().alert("Unknown setting.").send().await;
+                    return;
+                }
+                let key = key.to_owned();
                 let page = parts
                     .get(3)
                     .and_then(|s| s.parse::<usize>().ok())
@@ -1778,6 +1835,10 @@ impl SettingsStore {
             }
             "tog" => {
                 let key = parts.get(2).copied().unwrap_or("");
+                if !BOT_VAR_KEYS.contains(&key) || !is_bool_bot_var(key) {
+                    let _ = query.answer().alert("Unknown setting.").send().await;
+                    return;
+                }
                 let page = parts
                     .get(3)
                     .and_then(|s| s.parse::<usize>().ok())
@@ -1797,6 +1858,10 @@ impl SettingsStore {
             }
             "rv" => {
                 let key = parts.get(2).copied().unwrap_or("");
+                if !BOT_VAR_KEYS.contains(&key) {
+                    let _ = query.answer().alert("Unknown setting.").send().await;
+                    return;
+                }
                 let page = parts
                     .get(3)
                     .and_then(|s| s.parse::<usize>().ok())
@@ -1804,8 +1869,10 @@ impl SettingsStore {
                 self.clear_prompt(chat_id, uid).await;
                 let res = self.reset_single_bot_setting(key).await;
                 let toast = match res {
-                    Ok(v) => format!("{key} reset to {}", empty_or(&v, "(empty)")),
-                    Err(e) => e,
+                    Ok(v) => {
+                        truncate_alert(&format!("{key} reset to {}", empty_or(&v, "(empty)")), 190)
+                    }
+                    Err(e) => truncate_alert(&e, 190),
                 };
                 let _ = query.answer().text(&toast).send().await;
                 let (text, markup) = self.render_bot_vars_page(page, true).await;
@@ -1829,7 +1896,7 @@ impl SettingsStore {
                 self.reset_bot_settings().await;
                 let _ = query
                     .answer()
-                    .text("Reset all to .env defaults.")
+                    .text("All settings reset to defaults.")
                     .send()
                     .await;
                 let (text, markup) = self.bot_settings_root_menu();
@@ -1904,6 +1971,13 @@ impl SettingsStore {
             }
             "tog" => {
                 let key = parts.get(3).copied().unwrap_or("");
+                if !matches!(
+                    key,
+                    "AS_DOCUMENT" | "EQUAL_SPLITS" | "SPLIT_EXT_SUFFIX" | "MEDIA_GROUP"
+                ) {
+                    let _ = query.answer().alert("Unknown setting.").send().await;
+                    return;
+                }
                 let current = {
                     let g = self.global.read().await;
                     let users = self.users.read().await;
@@ -1962,7 +2036,12 @@ impl SettingsStore {
                 .await;
             }
             "ed" => {
-                let key = parts.get(3).copied().unwrap_or("").to_owned();
+                let key = parts.get(3).copied().unwrap_or("");
+                if !USER_VAR_KEYS.contains(&key) {
+                    let _ = query.answer().alert("Unknown setting.").send().await;
+                    return;
+                }
+                let key = key.to_owned();
                 let menu_msg = query.load_message().await.ok().map(Box::new);
                 let _ = query.answer().send().await;
                 let extra_hint = if key == "LEECH_SPLIT_SIZE" {
@@ -2324,6 +2403,17 @@ mod tests {
         assert!(sanitize_private_filename("bot.session").is_none());
         assert!(sanitize_private_filename("access.json").is_none());
         assert!(sanitize_private_filename("a/b.txt").is_none());
+    }
+
+    #[test]
+    fn user_var_allowlist_blocks_dump_chat_and_caps_text_length() {
+        assert!(!USER_VAR_KEYS.contains(&"LEECH_DUMP_CHAT"));
+        assert!(USER_VAR_KEYS.contains(&"LEECH_SPLIT_SIZE"));
+        let long_val = "x".repeat(MAX_USER_SETTING_CHARS + 1);
+        assert!(validate_user_text_len("Prefix", &long_val).is_err());
+        assert!(validate_user_text_len("Prefix", "-").is_ok());
+        assert_eq!(truncate_alert("abcdef", 4), "abcd…");
+        assert_eq!(truncate_alert("ab", 4), "ab");
     }
 
     #[test]

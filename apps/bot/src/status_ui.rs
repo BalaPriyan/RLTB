@@ -520,13 +520,19 @@ impl StatusUi {
                             }
                         }
                         "st" => {
-                            entry.overview_mode = false;
-                            entry.page_no = 1;
-                            entry.status_filter = if arg == "ALL" {
-                                "All".to_owned()
+                            let valid_filter = if arg == "ALL" {
+                                Some("All")
                             } else {
-                                arg.to_owned()
+                                STATUS_FILTER_BUTTONS
+                                    .iter()
+                                    .find(|(code, _)| *code == arg)
+                                    .map(|(code, _)| *code)
                             };
+                            if let Some(f) = valid_filter {
+                                entry.overview_mode = false;
+                                entry.page_no = 1;
+                                entry.status_filter = f.to_owned();
+                            }
                         }
                         "ov" => entry.overview_mode = true,
                         _ => {}
@@ -900,6 +906,9 @@ impl StatusUi {
                         .await;
                 }
                 "ms" => {
+                    if !matches!(arg, "DL" | "UP" | "QD" | "QU" | "ALL") {
+                        return;
+                    }
                     let mut bm = ButtonMaker::new();
                     bm.data_button(
                         tpl.get("buttons.yes_bang"),
@@ -930,6 +939,9 @@ impl StatusUi {
                         .await;
                 }
                 "ok" => {
+                    if !matches!(arg, "DL" | "UP" | "QD" | "QU" | "ALL") {
+                        return;
+                    }
                     let filter_user = (uid != 0).then_some(uid);
                     let count = self.tasks.cancel_all(filter_user, arg).await;
                     let count_str = count.to_string();

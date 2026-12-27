@@ -426,12 +426,16 @@ impl RssManager {
                         let mut out = mltb_core::ui()
                             .render("rss.latest_header", &[("title", &escape_html(&sub.title))]);
                         for (i, it) in items.iter().take(5).enumerate() {
-                            out.push_str(&format!(
-                                "\n{}. <a href=\"{}\">{}</a>",
-                                i + 1,
-                                escape_html(&it.link),
-                                escape_html(&it.title)
-                            ));
+                            let safe_title = escape_html(&it.title);
+                            if is_safe_feed_link(&it.link) {
+                                out.push_str(&format!(
+                                    "\n{}. <a href=\"{}\">{safe_title}</a>",
+                                    i + 1,
+                                    escape_html(&it.link),
+                                ));
+                            } else {
+                                out.push_str(&format!("\n{}. {safe_title}", i + 1));
+                            }
                         }
                         let _ = query.answer().reply(html_message(&out)).await;
                     }
@@ -877,6 +881,12 @@ fn decode_numeric_xml_entities(input: &str) -> String {
     out
 }
 
+/// Allow only safe clickable URL schemes in Telegram `<a href="...">` RSS links.
+fn is_safe_feed_link(link: &str) -> bool {
+    let lower = link.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("magnet:")
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -988,5 +998,15 @@ mod tests {
             "Bob's “Show”"
         );
         assert_eq!(unescape_xml("keep &#bad; literal"), "keep &#bad; literal");
+    }
+
+    #[test]
+    fn rejects_unsafe_feed_link_schemes() {
+        assert!(is_safe_feed_link("https://example.com/item"));
+        assert!(is_safe_feed_link("http://example.com/item"));
+        assert!(is_safe_feed_link("magnet:?xt=urn:btih:abc"));
+        assert!(!is_safe_feed_link("javascript:alert(1)"));
+        assert!(!is_safe_feed_link("data:text/html,hi"));
+        assert!(!is_safe_feed_link("file:///etc/passwd"));
     }
 }

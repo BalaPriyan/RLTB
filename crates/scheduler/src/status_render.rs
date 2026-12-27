@@ -171,7 +171,8 @@ pub fn render_status_page(
         if status_filter.eq_ignore_ascii_case("all") {
             return None;
         }
-        text.push_str(&tpl.render("status.empty_filtered", &[("filter", status_filter)]));
+        let safe_filter = escape_html(status_filter);
+        text.push_str(&tpl.render("status.empty_filtered", &[("filter", &safe_filter)]));
     } else {
         for (offset, task) in tasks.iter().skip(start).take(limit).enumerate() {
             let idx = start + offset + 1;
@@ -432,5 +433,13 @@ mod tests {
         assert_eq!(format_progress_bar(0.0), "[○○○○○○○○○○○○]");
         assert_eq!(format_progress_bar(50.0), "[●●●●●●◓○○○○○]");
         assert_eq!(format_progress_bar(100.0), "[●●●●●●●●●●●●]");
+    }
+
+    #[test]
+    fn escapes_html_in_status_filter_label() {
+        let footer = StatusFooter::unavailable();
+        let page = render_status_page(&[], 1, 1, "<b>XSS</b>", 4, 10, footer).unwrap();
+        assert!(!page.text.contains("<b>XSS</b>"));
+        assert!(page.text.contains("&lt;b&gt;XSS&lt;/b&gt;"));
     }
 }

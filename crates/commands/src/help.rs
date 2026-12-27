@@ -86,7 +86,7 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         aliases: &["c"],
         args: " [gid]",
         owner_only: false,
-        summary: "Cancel task by reply or GID",
+        summary: "Cancel task by reply or ID",
     },
     CommandHelpMeta {
         name: "cancelall",
@@ -121,7 +121,7 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         aliases: &["clearloads"],
         args: "",
         owner_only: true,
-        summary: "Clear cached chat sessions",
+        summary: "Clear pending menus",
     },
     CommandHelpMeta {
         name: "stats",
@@ -142,7 +142,7 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         aliases: &["sp"],
         args: "",
         owner_only: false,
-        summary: "Run live internet speedtest",
+        summary: "Network speedtest",
     },
     CommandHelpMeta {
         name: "forcestart",
@@ -170,14 +170,14 @@ pub const HELP_META: &[CommandHelpMeta] = &[
         aliases: &[],
         args: " <id>",
         owner_only: true,
-        summary: "Promote user to sudo",
+        summary: "Promote user to admin",
     },
     CommandHelpMeta {
         name: "rmsudo",
         aliases: &[],
         args: " <id>",
         owner_only: true,
-        summary: "Demote sudo user",
+        summary: "Remove admin role",
     },
     CommandHelpMeta {
         name: "restart",

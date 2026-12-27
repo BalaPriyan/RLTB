@@ -270,7 +270,8 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                                             mltb_telegram::ButtonPosition::Body,
                                                         );
                                                         let err_text = format!(
-                                                            "<b>{key}</b>\n✕ {}\n<i>Try again or send </i><code>-</code><i> to reset. (60s)</i>",
+                                                            "<b>{}</b>\n✕ {}\n<i>Try again or send </i><code>-</code><i> to reset (60s).</i>",
+                                                            escape_html(&key),
                                                             escape_html(&e)
                                                         );
                                                         let _ = p

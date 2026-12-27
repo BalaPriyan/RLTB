@@ -22,7 +22,7 @@ use mltb_downloader::rdlp::{
 };
 use mltb_macros::format_duration_compact;
 use mltb_scheduler::{TaskRecord, TaskStatus};
-use mltb_security::AccessPolicy;
+use mltb_security::{AccessPolicy, redact_error};
 use mltb_telegram::{ButtonMaker, ButtonPosition, html_message};
 use rdlp::Extracted;
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -417,7 +417,7 @@ impl YtdlManager {
             return;
         }
         if let Err(err) = validate_media_url(&url) {
-            let safe_err = escape_html(&err.to_string());
+            let safe_err = escape_html(&redact_error(&err, &self.secrets));
             let _ = message.reply(html_message(&safe_err)).await;
             return;
         }
@@ -425,7 +425,7 @@ impl YtdlManager {
             mltb_security::ensure_public_url(&url, 80, mltb_security::allow_private_urls_from_env())
                 .await
         {
-            let err_s = escape_html(&err);
+            let err_s = escape_html(&redact_error(&err, &self.secrets));
             let text = tpl.render("common.error_prefix", &[("error", &err_s)]);
             let _ = message.reply(html_message(&text)).await;
             return;
@@ -434,7 +434,7 @@ impl YtdlManager {
         let extracted = match extract_any(&self.rdlp, &url).await {
             Ok(ex) => ex,
             Err(err) => {
-                let err_s = escape_html(&err.to_string());
+                let err_s = escape_html(&redact_error(&err, &self.secrets));
                 let text = tpl.render("common.error_prefix", &[("error", &err_s)]);
                 let _ = message.reply(html_message(&text)).await;
                 return;
@@ -1307,7 +1307,8 @@ impl YtdlManager {
             self.status_ui.tasks.remove(task_id).await;
             return;
         }
-        warn!(task_id, mid, chat_id, error = %err, "ytdl task failed");
+        let redacted_err = redact_error(&err, &self.secrets);
+        warn!(task_id, mid, chat_id, error = %redacted_err, "ytdl task failed");
         let _ = tokio::fs::remove_dir_all(out_dir).await;
         self.status_ui.tasks.remove(task_id).await;
         if self.settings_store.incomplete_notifier().await
@@ -1317,7 +1318,10 @@ impl YtdlManager {
         {
             warn!(link = %link, error = %rm_err, "failed to remove failed ytdl task from MongoDB");
         }
-        let safe_err = escape_html(crate::leech::truncate_error_for_telegram(err, 1800));
+        let safe_err = escape_html(crate::leech::truncate_error_for_telegram(
+            &redacted_err,
+            1800,
+        ));
         let text = ui().render("common.error_prefix", &[("error", &safe_err)]);
         crate::leech::reply_html_with_retry(
             cmd_msg,

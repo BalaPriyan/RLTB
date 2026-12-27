@@ -283,7 +283,19 @@ pub async fn handle_log(
     }
 }
 
-/// Handle `ld:show` / `ld:cl` callbacks for the inline `📑 Log Display` button on `/log`.
+fn truncate_utf8_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Handle `ld:show` / `ld:cl` callbacks for the inline `≡ Log Display` button on `/log`.
 pub async fn handle_log_display_callback(
     client: &Client,
     query: &CallbackQuery,
@@ -326,13 +338,15 @@ pub async fn handle_log_display_callback(
         Err(err) => {
             let clean = redact_error(&err, secrets);
             tracing::warn!(error = %clean, path = log_file, "failed to read log file");
-            let _ = query.answer().alert(clean).send().await;
+            let alert = truncate_utf8_chars(&clean, 190);
+            let _ = query.answer().alert(alert).send().await;
             return;
         }
     };
     if raw.trim().is_empty() {
         let msg_text = tpl.render("log.empty", &[("path", log_file)]);
-        let _ = query.answer().alert(msg_text).send().await;
+        let alert = truncate_utf8_chars(&msg_text, 190);
+        let _ = query.answer().alert(alert).send().await;
         return;
     }
 
@@ -801,7 +815,10 @@ pub fn parse_imdb_response(body: &serde_json::Value, max_items: usize) -> Vec<Im
         .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(serde_json::Value::as_str)?;
-            if !id.starts_with("tt") {
+            if !(id.starts_with("tt")
+                && id.len() > 2
+                && id[2..].bytes().all(|b| b.is_ascii_digit()))
+            {
                 return None;
             }
             let title = item.get("l").and_then(serde_json::Value::as_str)?;
@@ -1085,5 +1102,20 @@ mod tests {
             size_after_kill, size_later,
             "timed-out child process kept writing after kill ({size_after_kill} -> {size_later})"
         );
+    }
+
+    #[test]
+    fn parse_imdb_response_rejects_malformed_ids_and_truncates_alerts() {
+        let body = serde_json::json!({
+            "d": [
+                { "id": "tt0133093", "l": "The Matrix", "y": 1999 },
+                { "id": "tt123\" onclick=\"x", "l": "Bad ID", "y": 2000 },
+                { "id": "tt", "l": "Empty Digits", "y": 2001 }
+            ]
+        });
+        let items = parse_imdb_response(&body, 5);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "tt0133093");
+        assert_eq!(truncate_utf8_chars("ééééé", 3), "ééé…");
     }
 }
