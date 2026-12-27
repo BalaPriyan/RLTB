@@ -36,22 +36,22 @@
     "cancelled_notice": "Bot is <b>{reason}</b>. Cancelled <b>{count}</b> active task(s)."
   },
   "users": {
-    "header": "<b>Users ({count})</b>\n{lines}",
-    "empty": "<b>Users</b>\n<i>No users found.</i>",
+    "header": "<b>👥 Users ({count})</b>\n{lines}",
+    "empty": "<b>👥 Users</b>\n<i>No users found.</i>",
     "file_caption": "Users list"
   },
   "rss": {
-    "menu_header": "<b>RSS</b>\n<b>Subscriptions:</b> <code>{count}</code>\n<b>Interval:</b> <code>{delay}s</code> | <b>Chat:</b> <code>{rss_chat}</code>",
-    "subscribe_prompt": "Send: <code>Title https://feed-url [-inf w1|w2] [-exf w3|w4]</code> (60s timeout)",
+    "menu_header": "<b>📡 RSS Feeds</b>\n<b>Active:</b> <code>{count}</code> · <b>Every:</b> <code>{delay}s</code>\n<b>Target:</b> <code>{rss_chat}</code>",
+    "subscribe_prompt": "<b>Add RSS Feed</b>\nSend: <code>Title https://feed-url [-inf w1|w2] [-exf w3|w4]</code>\n<i>(60s timeout)</i>",
     "empty": "<i>No RSS subscriptions yet.</i>",
-    "list_header": "<b>Your RSS Subscriptions</b>\n",
+    "list_header": "<b>📡 Your RSS Subscriptions</b>\n",
     "list_empty": "<i>No items found.</i>",
-    "latest_header": "<b>Latest from {title}</b>\n",
-    "subscribed": "Subscribed: <b>{title}</b> ({count} item(s))",
-    "paused_all": "All paused.",
-    "resumed_all": "All resumed.",
-    "deleted_all": "All subscriptions deleted.",
-    "truncated": "All RSS feeds cleared.",
+    "latest_header": "<b>📰 Latest from {title}</b>\n",
+    "subscribed": "✅ Subscribed: <b>{title}</b> ({count} item(s))",
+    "paused_all": "⏸ All feeds paused.",
+    "resumed_all": "▶️ All feeds resumed.",
+    "deleted_all": "🗑 All subscriptions deleted.",
+    "truncated": "🗑 All RSS feeds cleared.",
     "not_found": "Feed not found.",
     "already_deleted": "Feed already deleted."
   },
@@ -114,149 +114,149 @@
     "leech": "<b>/leech{suffix}</b> (<code>/l{suffix}</code>) — Download links &amp; files to your DM\n\n• Direct links, Pixeldrain, GitHub, Dropbox, Google Drive, MediaFire\n• Magnets, <code>.torrent</code> URLs, or reply to a <code>.torrent</code> file\n• FTP / FTPS / SFTP links\n• Reply to any Telegram file with <code>/leech{suffix} [-n name]</code>\n• Bulk mode: <code>/leech{suffix} -b [start:end]</code> (reply to links or <code>.txt</code>, up to 100)\n\n<b>Options:</b> <code>-n name</code>, <code>-c 1..16</code>, <code>-au user</code>, <code>-ap pass</code>, <code>-h K: V|K2: V2</code>, <code>-doc</code>, <code>-med</code>, <code>-sp size</code>, <code>-ses</code>, <code>-ns pattern</code>, <code>-f</code>/<code>-fd</code>/<code>-fu</code>"
   },
   "ping": {
-    "start": "<i>Starting Ping..</i>",
-    "result": "<b>Pong</b>\n<code>{ms} ms..</code>"
+    "start": "<i>🏓 Pinging...</i>",
+    "result": "<b>🏓 Pong</b>\n<code>{ms} ms</code>"
   },
   "id": {
-    "user_line": "<b>User ID:</b> <code>{user_id}</code> ({first_name}{username})",
+    "user_line": "<b>User:</b> <code>{user_id}</code> ({first_name}{username})",
     "username_suffix": " (@{username})",
-    "user_unknown": "<b>User ID:</b> unknown",
-    "body": "{user_line}\n<b>Chat ID:</b> <code>{chat_id}</code> ({chat_type})\n<b>Message ID:</b> <code>{message_id}</code>",
-    "replied_line": "\n<b>Replied Message ID:</b> <code>{replied_id}</code>"
+    "user_unknown": "<b>User:</b> unknown",
+    "body": "<b>🪪 Info</b>\n{user_line}\n<b>Chat:</b> <code>{chat_id}</code> ({chat_type})\n<b>Message:</b> <code>{message_id}</code>",
+    "replied_line": "\n<b>Replied:</b> <code>{replied_id}</code>"
   },
   "echo": {
-    "usage": "Usage: <code>/echo{suffix} &lt;text&gt;</code> or reply to a text message."
+    "usage": "Usage: <code>/echo{suffix} &lt;text&gt;</code> or reply to a message."
   },
   "uptime": {
-    "body": "<b>Bot Uptime:</b> {uptime}"
+    "body": "<b>⏱ Uptime:</b> <code>{uptime}</code>"
   },
   "clean": {
-    "done": "🧹 <b>Cleaned downloads directory!</b>\n<b>Removed:</b> {items} item(s) ({size}){skipped}",
-    "skipped_line": "\n<b>Skipped active task(s):</b> {count}",
-    "failed": "❌ Failed to clean downloads directory: <code>{error}</code>"
+    "done": "🧹 <b>Cleanup Complete</b>\n<b>Removed:</b> <code>{items}</code> item(s) ({size}){skipped}",
+    "skipped_line": "\n<b>Skipped active:</b> <code>{count}</code>",
+    "failed": "❌ Cleanup failed: <code>{error}</code>"
   },
   "log": {
     "missing": "Log file not found: <code>{path}</code>",
     "empty": "Log file is empty: <code>{path}</code>",
-    "caption": "Bot log: {path}",
-    "display_header": "<b>Log Tail</b> (<code>{path}</code>)\n<pre>{content}</pre>"
+    "caption": "📄 Bot log: {path}",
+    "display_header": "<b>📄 Recent Logs</b> (<code>{path}</code>)\n<pre>{content}</pre>"
   },
   "shell": {
-    "usage": "No command to execute was given.\nUsage: <code>/shell{suffix} &lt;command&gt;</code>",
+    "usage": "Usage: <code>/shell{suffix} &lt;command&gt;</code>",
     "stdout_header": "<b>Stdout</b>\n<pre>{output}</pre>\n",
     "stderr_header": "<b>Stderr</b>\n<pre>{output}</pre>",
-    "no_reply": "No Reply",
-    "timeout": "❌ Command timed out after {secs}s.",
-    "output_caption": "Shell output for: {cmd}"
+    "no_reply": "No output.",
+    "timeout": "⏱ Command timed out after <code>{secs}s</code>.",
+    "output_caption": "Shell output: {cmd}"
   },
   "clearlocals": {
-    "done": "<code>Locals Cleared.</code> ({count} cached session(s) in this chat)"
+    "done": "🧹 Cleared <code>{count}</code> pending menu(s) in this chat."
   },
   "stats": {
-    "body": "<b>BOT VERSION</b>\n<b>Bot Version:</b> {bot_version}\n<b>FFmpeg:</b> {ffmpeg}\n<b>Node.js:</b> {node}\n\n<b>BOT SYSTEM</b>\n<b>Bot Uptime:</b> {uptime}\n<b>OS Uptime:</b> {os_uptime}\n<b>OS Arch:</b> {os} ({arch})\n\n<b>CPU:</b> {cpu_pct} ({cores} core(s))\n{cpu_bar}\n\n<b>RAM:</b> {ram_pct}\n{ram_bar}\n<b>Used:</b> {mem_used} | <b>Free:</b> {mem_free} | <b>Total:</b> {mem_total}\n\n<b>SWAP:</b> {swap_pct}\n{swap_bar}\n<b>Total:</b> {swap_total}\n\n<b>DISK:</b> {disk_pct}\n{disk_bar}\n<b>Used:</b> {disk_used} | <b>Free:</b> {disk_free} | <b>Total:</b> {disk_total}\n\n<b>BOT DATA</b>\n<b>Upload:</b> {net_tx} | <b>Download:</b> {net_rx}",
+    "body": "<b>📊 System Stats</b>\n\n<b>Version:</b> <code>{bot_version}</code>\n<b>Uptime:</b> <code>{uptime}</code> · <b>OS:</b> <code>{os_uptime}</code>\n<b>System:</b> <code>{os} ({arch})</code>\n\n<b>CPU</b> — <code>{cpu_pct}</code> ({cores} cores)\n{cpu_bar}\n\n<b>RAM</b> — <code>{ram_pct}</code>\n{ram_bar}\n<code>{mem_used}</code> used · <code>{mem_free}</code> free · <code>{mem_total}</code> total\n\n<b>SWAP</b> — <code>{swap_pct}</code>\n{swap_bar}\n<code>{swap_total}</code> total\n\n<b>DISK</b> — <code>{disk_pct}</code>\n{disk_bar}\n<code>{disk_used}</code> used · <code>{disk_free}</code> free · <code>{disk_total}</code> total\n\n<b>Network:</b> ↑ <code>{net_tx}</code> · ↓ <code>{net_rx}</code>",
     "unavailable": "N/A"
   },
   "speedtest": {
-    "initializing": "<i>Initializing Speedtest...</i>",
-    "body": "<b>SPEEDTEST INFO</b>\n<b>Upload:</b> <code>{upload}</code>\n<b>Download:</b> <code>{download}</code>\n<b>Ping:</b> <code>{ping}</code>\n<b>Time:</b> <code>{time}</code>\n<b>Data Sent:</b> <code>{data_sent}</code>\n<b>Data Received:</b> <code>{data_received}</code>\n\n<b>SPEEDTEST SERVER</b>\n<b>Name:</b> <code>{server_name}</code>\n<b>Country:</b> <code>{server_country}, {server_cc}</code>\n<b>Sponsor:</b> <code>{server_sponsor}</code>\n<b>Latency:</b> <code>{server_latency}</code>\n<b>Latitude:</b> <code>{server_lat}</code>\n<b>Longitude:</b> <code>{server_lon}</code>\n\n<b>CLIENT DETAILS</b>\n<b>IP Address:</b> <code>{client_ip}</code>\n<b>Latitude:</b> <code>{client_lat}</code>\n<b>Longitude:</b> <code>{client_lon}</code>\n<b>Country:</b> <code>{client_country}</code>\n<b>ISP:</b> <code>{client_isp}</code>\n<b>ISP Rating:</b> <code>{client_rating}</code>"
+    "initializing": "<i>⚡ Running speedtest...</i>",
+    "body": "<b>⚡ Speedtest</b>\n\n<b>↓ Download:</b> <code>{download}</code>\n<b>↑ Upload:</b> <code>{upload}</code>\n<b>Ping:</b> <code>{ping}</code>\n<b>Data:</b> ↑ <code>{data_sent}</code> · ↓ <code>{data_received}</code>\n\n<b>Server</b>\n<code>{server_name}</code> — {server_country} ({server_cc})\n<b>Sponsor:</b> {server_sponsor} · <b>Latency:</b> <code>{server_latency}</code>\n\n<b>Network</b>\n<b>ISP:</b> {client_isp} · <b>Country:</b> {client_country}\n<i>{time}</i>"
   },
   "imdb": {
-    "usage": "Usage: <code>/imdb{suffix} &lt;movie or show title&gt;</code>",
-    "not_found": "No IMDb results found for: <code>{query}</code>",
-    "header": "<b>IMDb Results for \"{query}\"</b>\n",
+    "usage": "Usage: <code>/imdb{suffix} &lt;title&gt;</code>",
+    "not_found": "No results found for: <code>{query}</code>",
+    "header": "<b>🎬 IMDb Results</b> — \"{query}\"\n",
     "item": "\n<b>{index}.</b> <a href=\"https://www.imdb.com/title/{id}/\">{title}</a> ({year})\n<b>Type:</b> <code>{kind}</code>{rank}\n{stars}<b>ID:</b> <code>{id}</code>\n",
-    "rank_suffix": " | <b>Rank:</b> <code>#{rank}</code>",
+    "rank_suffix": " · <b>Rank:</b> <code>#{rank}</code>",
     "stars_prefix": "<b>Cast:</b> {stars}\n",
     "no_year": "?",
     "no_type": "title"
   },
   "ytdl": {
     "usage": "Usage: <code>/ytdl{suffix} &lt;url&gt;</code>",
-    "choose_video": "<b>Choose Video Quality:</b>\n<code>{title}</code>\n<b>Timeout:</b> {timeout}",
-    "choose_playlist": "<b>Choose Playlist Videos Quality:</b>\n<code>{title}</code>\n<b>Timeout:</b> {timeout}",
-    "choose_bitrate": "<b>Choose Bit rate for {group}:</b>\n<b>Timeout:</b> {timeout}",
-    "choose_mp3": "<b>Choose mp3 Audio{plural} Bitrate:</b>\n<b>Timeout:</b> {timeout}",
-    "choose_audio_format": "<b>Choose Audio{plural} Format:</b>\n<b>Timeout:</b> {timeout}",
-    "choose_audio_quality": "<b>Choose Audio{plural} Quality ({format}):</b>\n0 is best and 10 is worst\n<b>Timeout:</b> {timeout}",
+    "choose_video": "<b>Select Video Quality</b>\n<code>{title}</code>\n<i>⏱ {timeout}</i>",
+    "choose_playlist": "<b>Select Playlist Quality</b>\n<code>{title}</code>\n<i>⏱ {timeout}</i>",
+    "choose_bitrate": "<b>Select Bitrate — {group}</b>\n<i>⏱ {timeout}</i>",
+    "choose_mp3": "<b>Select MP3{plural} Bitrate</b>\n<i>⏱ {timeout}</i>",
+    "choose_audio_format": "<b>Select Audio{plural} Format</b>\n<i>⏱ {timeout}</i>",
+    "choose_audio_quality": "<b>Select Audio{plural} Quality ({format})</b>\n<i>0 = best · 10 = smallest · ⏱ {timeout}</i>",
     "single_variant_button": "{key} ({size})",
     "bitrate_button": "{tbr}K ({size})",
     "mp3_button": "{bitrate}K-mp3",
     "playlist_mp4_button": "{height}-mp4",
     "playlist_webm_button": "{height}-webm",
-    "timed_out": "Timed Out. Task has been cancelled!",
-    "cancelled": "Task has been cancelled.",
-    "stopped_by_user": "Stopped by User!",
-    "playlist_empty": "No downloadable entries in playlist.",
-    "worker_exited": "download worker exited unexpectedly",
-    "upload_caption": "{title}\nSize: {size}  ·  Format: {format}",
-    "done": "<b>{title}</b>\n<b>Size:</b> {size} · <b>Format:</b> <code>{format}</code>\n<b>Time:</b> {total_time} <i>(DL: {dl_time} · UL: {ul_time})</i>",
-    "toast_expired": "Session expired.",
-    "toast_forbidden": "This menu belongs to another user.",
+    "timed_out": "⏱ Selection timed out.",
+    "cancelled": "Cancelled.",
+    "stopped_by_user": "Stopped by user.",
+    "playlist_empty": "No downloadable items found in this playlist.",
+    "worker_exited": "Download failed unexpectedly. Please retry.",
+    "upload_caption": "{title}\nSize: {size} · Format: {format}",
+    "done": "<b>✅ {title}</b>\n<b>Size:</b> {size} · <b>Format:</b> <code>{format}</code>\n<b>Time:</b> {total_time} <i>(DL: {dl_time} · UL: {ul_time})</i>",
+    "toast_expired": "Menu expired.",
+    "toast_forbidden": "Not your menu.",
     "toast_cancelled": "Cancelled.",
-    "toast_starting": "Starting download...",
-    "toast_starting_playlist": "Starting playlist download...",
-    "toast_starting_audio": "Starting audio download...",
+    "toast_starting": "Starting...",
+    "toast_starting_playlist": "Starting playlist...",
+    "toast_starting_audio": "Starting audio...",
     "toast_starting_best_video": "Starting best video...",
     "toast_starting_best_audio": "Starting best audio..."
   },
   "status": {
-    "empty": "No Active Tasks!\nEach user can get status for his tasks by adding <code>me</code> or <code>user_id</code> after cmd: <code>/status{suffix} me</code>\n\n<b>CPU:</b> {cpu} | <b>FREE:</b> {free}\n<b>RAM:</b> {ram} | <b>UPTIME:</b> {uptime}",
-    "empty_filtered": "No Active <b>{filter}</b> Tasks!\n\n",
+    "empty": "<b>✨ No Active Tasks</b>\n\nFilter yours with <code>/status{suffix} me</code>\n\n<b>CPU:</b> {cpu} · <b>FREE:</b> {free}\n<b>RAM:</b> {ram} · <b>UP:</b> {uptime}",
+    "empty_filtered": "<b>No Active {filter} Tasks</b>\n\n",
     "bar_filled": "●",
     "bar_partials": "◔,◓,◒,◑,◐,◕,●",
     "bar_empty": "○",
-    "item_header": "<b>{index}.{status}:</b> <code>{name}</code>\n",
-    "item_transfer": "{bar} {pct}%\n<b>Processed:</b> {processed} / {total}\n{parts_line}<b>Speed:</b> {speed} | <b>ETA:</b> {eta}\n",
+    "item_header": "<b>{index}. {status}:</b> <code>{name}</code>\n",
+    "item_transfer": "{bar} <b>{pct}%</b>\n<b>Done:</b> {processed} / {total}\n{parts_line}<b>Speed:</b> {speed} · <b>ETA:</b> {eta}\n",
     "item_parts": "<b>Parts:</b> {current}/{total}\n",
     "item_simple": "<b>Size:</b> {total}\n",
-    "item_gid": "<b>Engine:</b> {engine}\n<b>GID:</b> <code>{gid}</code>\n\n",
-    "page_info": "<b>Page:</b> {page}/{total_pages} | <b>Tasks:</b> {total_tasks} | <b>Step:</b> {step}\n",
-    "footer": "<b>CPU:</b> {cpu} | <b>FREE:</b> {free}\n<b>RAM:</b> {ram} | <b>UPTIME:</b> {uptime}",
-    "overview": "<b>DL:</b> {dl} | <b>UP:</b> {up} | <b>SD:</b> {sd} | <b>AR:</b> {ar}\n<b>EX:</b> {ex} | <b>SP:</b> {sp} | <b>QD:</b> {qd} | <b>QU:</b> {qu}\n<b>CL:</b> {cl} | <b>CK:</b> {ck} | <b>PA:</b> {pa} | <b>SV:</b> {sv}\n<b>CM:</b> {cm} | <b>FF:</b> {ff}\n\n<b>ODLS:</b> {dl_speed}/s\n<b>OULS:</b> {up_speed}/s\n<b>OSDS:</b> {seed_speed}/s"
+    "item_gid": "<b>Mode:</b> {engine} · <b>ID:</b> <code>{gid}</code>\n\n",
+    "page_info": "<b>Page:</b> {page}/{total_pages} · <b>Tasks:</b> {total_tasks} · <b>Step:</b> {step}\n",
+    "footer": "<b>CPU:</b> {cpu} · <b>FREE:</b> {free}\n<b>RAM:</b> {ram} · <b>UP:</b> {uptime}",
+    "overview": "<b>📋 Task Overview</b>\n\n<b>DL:</b> {dl} · <b>UP:</b> {up} · <b>SD:</b> {sd} · <b>AR:</b> {ar}\n<b>EX:</b> {ex} · <b>SP:</b> {sp} · <b>QD:</b> {qd} · <b>QU:</b> {qu}\n<b>CL:</b> {cl} · <b>CK:</b> {ck} · <b>PA:</b> {pa} · <b>SV:</b> {sv}\n<b>CM:</b> {cm} · <b>FF:</b> {ff}\n\n<b>↓ DL:</b> {dl_speed}/s · <b>↑ UP:</b> {up_speed}/s · <b>SD:</b> {seed_speed}/s"
   },
   "force": {
-    "started_both": "Task force-started from queue: <code>{name}</code>",
-    "started_dl": "Download queue bypassed for: <code>{name}</code>",
-    "started_up": "Upload queue bypassed for: <code>{name}</code>",
+    "started_both": "⚡ Force-started: <code>{name}</code>",
+    "started_dl": "⚡ Download queue bypassed: <code>{name}</code>",
+    "started_up": "⚡ Upload queue bypassed: <code>{name}</code>",
     "toast_started": "Force started!"
   },
   "auth": {
-    "added": "Authorized: <code>{id}</code>",
-    "already": "Already Authorized: <code>{id}</code>",
-    "removed": "Unauthorized: <code>{id}</code>",
-    "from_env": "<code>{id}</code> is configured via <code>.env</code>; remove it there.",
-    "not_present": "Already Unauthorized: <code>{id}</code>"
+    "added": "✅ Authorized: <code>{id}</code>",
+    "already": "Already authorized: <code>{id}</code>",
+    "removed": "🚫 Removed access: <code>{id}</code>",
+    "from_env": "<code>{id}</code> is set in server config; remove it there.",
+    "not_present": "Already unauthorized: <code>{id}</code>"
   },
   "sudo": {
-    "added": "Promoted as Sudo: <code>{id}</code>",
-    "already": "Already Sudo: <code>{id}</code>",
-    "removed": "Demoted from Sudo: <code>{id}</code>",
-    "from_env": "<code>{id}</code> is configured via <code>.env</code>; remove it there.",
-    "not_present": "Already Not Sudo: <code>{id}</code>"
+    "added": "🛡 Added admin: <code>{id}</code>",
+    "already": "Already an admin: <code>{id}</code>",
+    "removed": "Removed admin: <code>{id}</code>",
+    "from_env": "<code>{id}</code> is set in server config; remove it there.",
+    "not_present": "Not an admin: <code>{id}</code>"
   },
   "restart": {
-    "confirm": "Are you sure you want to restart the bot?",
-    "restarting": "<i>Restarting...</i>",
-    "success": "<b>Restarted Successfully!</b>",
+    "confirm": "Restart the bot now?",
+    "restarting": "<i>♻️ Restarting...</i>",
+    "success": "<b>✅ Restarted successfully.</b>",
     "cancelled": "Restart cancelled."
   },
   "cancel": {
-    "not_found": "GID: <code>{gid}</code> Not Found.",
-    "not_active": "This is not an active task!",
-    "usage": "Reply to an active Command message which was used to start the download or send <code>/cancel{suffix} GID</code> to cancel it!",
-    "not_for_you": "This task is not for you!",
-    "cancelling": "Cancelling: <code>{name}</code>",
-    "no_active_tasks": "No active tasks!",
-    "choose_tasks": "Choose tasks to cancel!",
-    "confirm_single": "Are you sure you want to cancel this task?",
-    "confirm_all": "Are you sure you want to cancel all <b>{filter}</b> tasks?",
-    "cancelled_count": "Cancelled <b>{count}</b> matching task(s).",
-    "toast_already_done": "Task already cancelled or finished!",
+    "not_found": "Task <code>{gid}</code> not found.",
+    "not_active": "This task is no longer active.",
+    "usage": "Reply to a task command or send <code>/cancel{suffix} &lt;ID&gt;</code>.",
+    "not_for_you": "Not your task.",
+    "cancelling": "✖ Cancelling: <code>{name}</code>",
+    "no_active_tasks": "No active tasks.",
+    "choose_tasks": "Choose tasks to cancel:",
+    "confirm_single": "Cancel this task?",
+    "confirm_all": "Cancel all <b>{filter}</b> tasks?",
+    "cancelled_count": "Cancelled <b>{count}</b> task(s).",
+    "toast_already_done": "Already finished or cancelled.",
     "toast_cancelling": "Cancelling...",
     "label_downloading": "Downloading",
     "label_uploading": "Uploading",
-    "label_queued_dl": "QueuedDl",
-    "label_queued_up": "QueuedUp",
+    "label_queued_dl": "Queued DL",
+    "label_queued_up": "Queued UL",
     "label_all": "All"
   }
 }

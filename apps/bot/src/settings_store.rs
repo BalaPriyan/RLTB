@@ -2048,15 +2048,13 @@ impl SettingsStore {
                         let sudo = d.get_bool("SUDO").unwrap_or(false);
                         let dm = d.get_bool("DM_STARTED").unwrap_or(false);
                         let overrides = UserSettings::from_doc(&d).override_count();
-                        lines.push(format!(
-                            "<code>{uid}</code> | AUTH: {auth} | SUDO: {sudo} | DM: {dm} | Overrides: {overrides}"
-                        ));
+                        lines.push(format_user_row(uid, auth, sudo, dm, overrides));
                     }
                 }
                 Err(err) => {
                     let _ = message
                         .reply(html_message(&format!(
-                            "❌ DB error: <code>{}</code>",
+                            "❌ Could not load users: <code>{}</code>",
                             escape_html(&redact_error(&err, &self.secrets))
                         )))
                         .await;
@@ -2077,9 +2075,7 @@ impl SettingsStore {
                 let sudo = access.sudo_users.contains(&uid);
                 let dm = dm_started.contains(&uid);
                 let overrides = users.get(&uid).map_or(0, UserSettings::override_count);
-                lines.push(format!(
-                    "<code>{uid}</code> | AUTH: {auth} | SUDO: {sudo} | DM: {dm} | Overrides: {overrides}"
-                ));
+                lines.push(format_user_row(uid, auth, sudo, dm, overrides));
             }
         }
 
@@ -2111,6 +2107,29 @@ impl SettingsStore {
                 .document(uploaded);
             let _ = message.reply(input).await;
         }
+    }
+}
+
+fn format_user_row(uid: i64, auth: bool, sudo: bool, dm: bool, overrides: usize) -> String {
+    let mut tags = Vec::new();
+    if sudo {
+        tags.push("Admin");
+    }
+    if auth {
+        tags.push("Auth");
+    }
+    if dm {
+        tags.push("DM");
+    }
+    let badge = if tags.is_empty() {
+        "Guest".to_owned()
+    } else {
+        tags.join(" · ")
+    };
+    if overrides > 0 {
+        format!("• <code>{uid}</code> — {badge} (<code>{overrides}</code> custom)")
+    } else {
+        format!("• <code>{uid}</code> — {badge}")
     }
 }
 

@@ -304,7 +304,7 @@ impl RssManager {
         bm.data_button("Resume All", format!("rsf:re:{uid}"), ButtonPosition::Body);
         bm.data_button("Delete All", format!("rsf:da:{uid}"), ButtonPosition::Body);
         if is_sudo {
-            bm.data_button("Truncate DB", format!("rsf:tr:{uid}"), ButtonPosition::Body);
+            bm.data_button("Clear All", format!("rsf:tr:{uid}"), ButtonPosition::Body);
         }
         bm.data_button("Close", format!("rsf:cl:{uid}"), ButtonPosition::Footer);
         (text, bm.build_menu(2, 2, 2))

@@ -349,7 +349,7 @@ mod tests {
             100,
             Some(1),
             format!("video_{i}.mp4"),
-            "rdlp",
+            "Stream",
             TaskStatus::Download,
             Arc::new(AtomicBool::new(false)),
         );
@@ -380,7 +380,7 @@ mod tests {
         assert!(
             empty_filtered
                 .text
-                .contains("No Active <b>Upload</b> Tasks!")
+                .contains("<b>No Active Upload Tasks</b>")
         );
 
         let tasks: Vec<TaskRecord> = (1..=6).map(mk).collect();
@@ -390,19 +390,15 @@ mod tests {
         assert!(
             page1
                 .text
-                .contains("<b>Page:</b> 1/2 | <b>Tasks:</b> 6 | <b>Step:</b> 1")
+                .contains("<b>Page:</b> 1/2 · <b>Tasks:</b> 6 · <b>Step:</b> 1")
         );
         assert!(
             page1
                 .text
-                .contains("<b>CPU:</b> 12.5% | <b>FREE:</b> 20.00GB")
+                .contains("<b>CPU:</b> 12.5% · <b>FREE:</b> 20.00GB")
         );
-        assert!(
-            page1
-                .text
-                .contains("<b>RAM:</b> 41.2% | <b>UPTIME:</b> 2m5s")
-        );
-        assert!(page1.text.contains("<b>Engine:</b> rdlp"));
+        assert!(page1.text.contains("<b>RAM:</b> 41.2% · <b>UP:</b> 2m5s"));
+        assert!(page1.text.contains("<b>Mode:</b> Stream · <b>ID:</b>"));
         assert!(!page1.text.contains("<b>DL:</b>"));
         assert!(!page1.text.contains("<b>UL:</b>"));
     }
@@ -427,7 +423,7 @@ mod tests {
         assert!(
             multi_page
                 .text
-                .contains("<b>Processed:</b> 50.00B / 100.00B\n<b>Parts:</b> 2/4\n<b>Speed:</b>")
+                .contains("<b>Done:</b> 50.00B / 100.00B\n<b>Parts:</b> 2/4\n<b>Speed:</b>")
         );
     }
 

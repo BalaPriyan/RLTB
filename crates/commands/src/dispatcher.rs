@@ -232,11 +232,11 @@ mod tests {
 
         let calls = target.calls.lock().unwrap();
         assert_eq!(calls.replies.len(), 1);
-        assert_eq!(calls.replies[0].0, "<i>Starting Ping..</i>");
+        assert_eq!(calls.replies[0].0, "<i>🏓 Pinging...</i>");
         assert_eq!(calls.edits.len(), 1);
         assert_eq!(calls.edits[0].0, 500);
-        assert!(calls.edits[0].1.starts_with("<b>Pong</b>"));
-        assert!(calls.edits[0].1.ends_with(" ms..</code>"));
+        assert!(calls.edits[0].1.starts_with("<b>🏓 Pong</b>"));
+        assert!(calls.edits[0].1.ends_with(" ms</code>"));
     }
 
     #[tokio::test]
@@ -306,7 +306,7 @@ mod tests {
         assert!(calls.replies[0].0.contains("42"));
         assert!(calls.replies[0].0.contains("-1001"));
         assert!(calls.replies[1].0.contains("/ping1"));
-        assert!(calls.replies[2].0.contains("Bot Uptime:"));
+        assert!(calls.replies[2].0.contains("Uptime:"));
     }
 
     #[tokio::test]
