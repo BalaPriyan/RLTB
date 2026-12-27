@@ -41,9 +41,9 @@ use crate::settings_store::SettingsStore;
 use crate::status_ui::StatusUi;
 use crate::transfer_opts::{
     DiskTracker, QueueLimits, RESERVE_UNKNOWN_TASK_BYTES, apply_name_substitute, apply_prefix,
-    check_upload_capability, completion_markup, dm_start_markup, dump_message_link,
-    ensure_dm_started, is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption,
-    resolve_upload_targets, split_file_if_needed_with_progress,
+    check_upload_capability, completion_markup, dm_start_markup, ensure_dm_started,
+    is_extension_allowed, peak_disk_bytes_for_files, render_leech_caption, resolve_upload_targets,
+    split_file_if_needed_with_progress,
 };
 use crate::upload_runner::{
     PreparedUploadItem, UploadRunOutcome, execute_hybrid_upload, resolve_dump_peers,
@@ -608,21 +608,7 @@ impl LeechManager {
                 return;
             }
             let count_s = links.len().to_string();
-            let dump_suffix = if self
-                .settings_store
-                .effective_for_user(message.sender_id().and_then(|id| id.bot_api_dialog_id()))
-                .await
-                .leech_dump_chat
-                != 0
-            {
-                ui().get("leech.bulk_dump_suffix")
-            } else {
-                ""
-            };
-            let notice = ui().render(
-                "leech.bulk_queued",
-                &[("count", &count_s), ("dump_suffix", dump_suffix)],
-            );
+            let notice = ui().render("leech.bulk_queued", &[("count", &count_s)]);
             let _ = message.reply(html_message(&notice)).await;
             for (idx, link) in links.into_iter().enumerate() {
                 let mut child_args = base_args.clone();
@@ -1576,7 +1562,7 @@ impl LeechManager {
         let _ = peer_ref;
         let UploadRunOutcome {
             uploaded_bytes,
-            first_dump_msg_id,
+            first_dump_msg_id: _,
             upload_err,
             dm_unreachable,
             dm_copy_err,
@@ -1645,18 +1631,12 @@ impl LeechManager {
                     &[
                         ("name", &escape_html(&display_name)),
                         ("size", &size_s),
-                        ("engine", &escape_html(&engine_badge)),
                         ("files", &files_s),
                         ("sent_to", sent_to),
                         ("warn_line", warn_line),
                     ],
                 );
-                let dump_link = if has_dump_target {
-                    first_dump_msg_id
-                        .and_then(|id| dump_message_link(effective.leech_dump_chat, id))
-                } else {
-                    None
-                };
+                let _ = engine_badge;
                 let bot_username = self.settings_store.bot_username().await;
                 let dm_label = if dm_unreachable {
                     ui().get("buttons.start_bot_dm")
@@ -1664,12 +1644,7 @@ impl LeechManager {
                     ui().get("buttons.open_bot_dm")
                 };
                 let include_dm = chat_id < 0 || dm_unreachable;
-                let msg = match completion_markup(
-                    dump_link.as_deref(),
-                    &bot_username,
-                    include_dm,
-                    dm_label,
-                ) {
+                let msg = match completion_markup(None, &bot_username, include_dm, dm_label) {
                     Some(m) => html_message(&text).reply_markup(m),
                     None => html_message(&text),
                 };

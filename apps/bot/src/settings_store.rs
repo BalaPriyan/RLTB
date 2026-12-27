@@ -387,10 +387,16 @@ pub fn format_name_sub_rules(rules: &[NameSubRule]) -> String {
 pub enum PendingKind {
     BotSetting {
         key: String,
+        page: usize,
+        menu_msg: Option<Box<GrMessage>>,
     },
-    BotPrivateFile,
+    BotPrivateFile {
+        menu_msg: Option<Box<GrMessage>>,
+    },
     UserSetting {
         key: String,
+        menu_msg: Option<Box<GrMessage>>,
+        prompt_msg: Option<Box<GrMessage>>,
     },
     UserThumbnail {
         menu_msg: Option<Box<GrMessage>>,
@@ -1392,35 +1398,40 @@ impl SettingsStore {
     }
 
     fn bot_settings_root_menu(&self) -> (String, ReplyMarkup) {
-        let db_status = if let Some(db) = &self.db {
-            format!("Connected (<code>{}</code>)", escape_html(db.db().name()))
+        let db_status = if self.db.is_some() {
+            "Connected"
         } else {
-            "Offline (in-memory / local fallback)".to_owned()
+            "Offline"
         };
         let text = format!(
-            "<b>Bot Settings</b>\n<b>MongoDB:</b> {db_status}\n<i>Secrets (</i><code>BOT_TOKEN</code>, <code>TELEGRAM_HASH</code>, <code>DATABASE_URL</code>, <code>USER_SESSION_STRING</code><i>) are locked for security.</i>"
+            "<b>Bot Settings</b>\n<b>Storage:</b> <code>{db_status}</code>\n<i>Changes apply live. Credentials are locked.</i>"
         );
         let mut bm = ButtonMaker::new();
-        bm.data_button("Config Variables", "bs:var:0:view", ButtonPosition::Body);
+        bm.data_button("Config Variables", "bs:var:0:edit", ButtonPosition::Body);
         bm.data_button("Private Files", "bs:priv", ButtonPosition::Body);
         bm.data_button("Reset All", "bs:rst", ButtonPosition::Footer);
         bm.data_button("Close", "bs:cl", ButtonPosition::Footer);
         (text, bm.build_menu(2, 2, 2))
     }
 
-    fn bot_vars_page(page: usize, edit_mode: bool) -> (String, ReplyMarkup) {
+    fn bot_vars_page(g: &RuntimeSettings, page: usize, edit_mode: bool) -> (String, ReplyMarkup) {
         let total_pages = BOT_VAR_KEYS.len().div_ceil(BOT_VARS_PER_PAGE).max(1);
         let page = page.min(total_pages - 1);
         let start = page * BOT_VARS_PER_PAGE;
         let end = (start + BOT_VARS_PER_PAGE).min(BOT_VAR_KEYS.len());
         let state_label = if edit_mode { "edit" } else { "view" };
+        let mut lines = Vec::with_capacity(end - start);
+        for &key in &BOT_VAR_KEYS[start..end] {
+            let val = Self::get_bot_var_value(g, key).unwrap_or_default();
+            lines.push(format!(
+                "<b>{key}:</b> <code>{}</code>",
+                escape_html(empty_or(&val, "None"))
+            ));
+        }
         let text = format!(
-            "<b>Config Variables</b> | Page: <code>{page}</code> | State: <code>{state_label}</code>\n<i>Tap any variable to {action}.</i>",
-            action = if edit_mode {
-                "edit its value"
-            } else {
-                "inspect its value"
-            }
+            "<b>Bot Settings</b> — Page <code>{}/{total_pages}</code>\n<i>Tap a variable to edit.</i>\n\n{}",
+            page + 1,
+            lines.join("\n")
         );
 
         let mut bm = ButtonMaker::new();
@@ -1432,16 +1443,11 @@ impl SettingsStore {
             };
             bm.data_button(key, cb, ButtonPosition::Body);
         }
-        if edit_mode {
-            bm.data_button("View", format!("bs:var:{page}:view"), ButtonPosition::Body);
-        } else {
-            bm.data_button("Edit", format!("bs:var:{page}:edit"), ButtonPosition::Body);
-        }
         bm.data_button("Back", "bs:main", ButtonPosition::Body);
         bm.data_button("Close", "bs:cl", ButtonPosition::Body);
         for p in 0..total_pages {
             bm.data_button(
-                p.to_string(),
+                (p + 1).to_string(),
                 format!("bs:var:{p}:{state_label}"),
                 ButtonPosition::Footer,
             );
@@ -1454,50 +1460,48 @@ impl SettingsStore {
         key: &str,
         page: usize,
         has_user_session: bool,
+        error: Option<&str>,
     ) -> (String, ReplyMarkup) {
         let cur = Self::get_bot_var_value(g, key).unwrap_or_default();
         let display = escape_html(empty_or(&cur, "None"));
         let extra_hint = match key {
             "LEECH_SPLIT_SIZE" => {
                 let max = mltb_config::max_split_bytes(has_user_session);
-                let mode = if has_user_session {
-                    "4000 MiB default — USER_SESSION_STRING set"
-                } else {
-                    "2000 MiB default — bot mode"
-                };
                 format!(
-                    "\n<i>0 or - = auto ({}, {mode}). Accepts bytes or e.g. </i><code>500MB</code>, <code>1.5GB</code>, <code>2GB</code>.",
+                    "\n<i>0 or - = auto ({}). Example: </i><code>500MB</code>, <code>1.5GB</code>, <code>2GB</code>.",
                     mltb_downloader::common::format_bytes(max)
                 )
             }
             "UPLOAD_CONNECTIONS" => format!(
-                "\n<i>Parallel MTProto TCP sockets per large-file upload (1..=12; 1 = single-socket fallback; default {}). Changes take effect immediately without restart.</i>",
+                "\n<i>Upload connections (1..=12, default {}). Live.</i>",
                 mltb_config::DEFAULT_UPLOAD_CONNECTIONS
             ),
             "DOWNLOAD_CONNECTIONS" => format!(
-                "\n<i>Parallel MTProto TCP sockets per large Telegram media download (1..=12; 1 = single-stream fallback; default {}). Changes take effect immediately without restart.</i>",
+                "\n<i>Download connections (1..=12, default {}). Live.</i>",
                 mltb_config::DEFAULT_DOWNLOAD_CONNECTIONS
             ),
             "HTTP_CONNECTIONS" => format!(
-                "\n<i>Default parallel HTTP Range connections per /leech download when -c is omitted (1..=16; default {}).</i>",
+                "\n<i>Default HTTP connections (1..=16, default {}).</i>",
                 mltb_config::DEFAULT_HTTP_CONNECTIONS
             ),
             "BOT_MAX_TASKS" | "USER_MAX_TASKS" => {
-                "\n<i>Maximum concurrent active tasks (0 or - = unlimited). Applies live without restart.</i>"
-                    .to_owned()
+                "\n<i>Max active tasks (0 or - = unlimited). Live.</i>".to_owned()
             }
             "TORRENT_METADATA_TIMEOUT" => format!(
-                "\n<i>Magnet/metadata resolution timeout in seconds (30..=3600, 0 = disable, - = default {}).</i>",
+                "\n<i>Seconds (30..=3600, 0 = disable, - = default {}).</i>",
                 mltb_config::DEFAULT_TORRENT_METADATA_TIMEOUT_SECS
             ),
             "TORRENT_STALL_TIMEOUT" => format!(
-                "\n<i>Zero-progress stall timeout in seconds before aborting a torrent (60..=3600, 0 = disable, - = default {}).</i>",
+                "\n<i>Seconds (60..=3600, 0 = disable, - = default {}).</i>",
                 mltb_config::DEFAULT_TORRENT_STALL_TIMEOUT_SECS
             ),
             _ => String::new(),
         };
+        let err_line = error
+            .map(|e| format!("\n\n❌ {}", escape_html(e)))
+            .unwrap_or_default();
         let text = format!(
-            "Send a valid value for <code>{key}</code>.\n<b>Current value:</b> <code>{display}</code>{extra_hint}\n<i>Send </i><code>-</code><i> to clear. Timeout: 60 sec.</i>"
+            "<b>{key}</b>\n<b>Current:</b> <code>{display}</code>{extra_hint}{err_line}\n\n<i>Send a new value or </i><code>-</code><i> for default. (60s)</i>"
         );
         let mut bm = ButtonMaker::new();
         if is_bool_bot_var(key) {
@@ -1518,10 +1522,10 @@ impl SettingsStore {
         (text, bm.build_menu(2, 2, 2))
     }
 
-    async fn bot_private_files_menu(&self) -> (String, ReplyMarkup) {
+    async fn bot_private_files_menu(&self, error: Option<&str>) -> (String, ReplyMarkup) {
         let files = self.list_private_files().await;
         let list_text = if files.is_empty() {
-            "<i>No private files stored in MongoDB yet.</i>".to_owned()
+            "<i>No private files saved yet.</i>".to_owned()
         } else {
             files
                 .iter()
@@ -1529,14 +1533,46 @@ impl SettingsStore {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let err_line = error
+            .map(|e| format!("\n\n❌ {}", escape_html(e)))
+            .unwrap_or_default();
         let text = format!(
-            "<b>Private Files</b> (<code>settings.files</code>)\n{list_text}\n\n\
-<i>Send a document (≤ 5 MiB) to upload/replace, or send a filename as text to delete it.</i>\n<b>Timeout:</b> 60 sec"
+            "<b>Private Files</b>\n{list_text}{err_line}\n\n\
+<i>Send a file (≤ 5 MiB) to save, or send a filename to delete. (60s)</i>"
         );
         let mut bm = ButtonMaker::new();
         bm.data_button("Back", "bs:main", ButtonPosition::Body);
         bm.data_button("Close", "bs:cl", ButtonPosition::Body);
         (text, bm.build_menu(2, 2, 2))
+    }
+
+    /// Build the latest `/bsetting` variables page for in-place menu edits.
+    pub async fn render_bot_vars_page(
+        &self,
+        page: usize,
+        edit_mode: bool,
+    ) -> (String, ReplyMarkup) {
+        let g = self.global.read().await;
+        Self::bot_vars_page(&g, page, edit_mode)
+    }
+
+    /// Build the `/bsetting` editor screen (optionally with an inline validation error).
+    pub async fn render_bot_var_editor(
+        &self,
+        key: &str,
+        page: usize,
+        error: Option<&str>,
+    ) -> (String, ReplyMarkup) {
+        let g = self.global.read().await;
+        Self::bot_var_editor(&g, key, page, self.has_user_session(), error)
+    }
+
+    /// Build the `/bsetting` private files screen (optionally with an inline error).
+    pub async fn render_bot_private_files_menu(
+        &self,
+        error: Option<&str>,
+    ) -> (String, ReplyMarkup) {
+        self.bot_private_files_menu(error).await
     }
 
     fn user_settings_menu(
@@ -1556,9 +1592,6 @@ impl SettingsStore {
             .unwrap_or(&g.leech_filename_prefix);
         let eff_caption = u.and_then(|x| x.leech_caption.as_deref()).unwrap_or("");
         let has_thumb = crate::transfer_opts::user_thumbnail_path(user_id).is_file();
-        let eff_dump = u
-            .and_then(|x| x.leech_dump_chat)
-            .unwrap_or(g.leech_dump_chat);
         let raw_split = u
             .and_then(|x| x.leech_split_size)
             .unwrap_or(g.leech_split_size);
@@ -1569,10 +1602,7 @@ impl SettingsStore {
                 mltb_downloader::common::format_bytes(eff_split)
             )
         } else {
-            format!(
-                "{} ({eff_split} B)",
-                mltb_downloader::common::format_bytes(eff_split)
-            )
+            mltb_downloader::common::format_bytes(eff_split)
         };
         let eff_excl = u
             .and_then(|x| x.excluded_extensions.as_deref())
@@ -1585,17 +1615,17 @@ impl SettingsStore {
             .unwrap_or(&g.name_substitute);
 
         let text = format!(
-            "<b>User Settings</b> (<code>{user_id}</code>)\n<i>Personal overrides saved in MongoDB </i><code>users</code><i>. Send </i><code>-</code><i> to reset a field.</i>\n\n\
+            "<b>Settings</b>\n<i>Tap a button to customize. Send </i><code>-</code><i> to reset.</i>\n\n\
 <b>As Document:</b> <code>{eff_doc}</code> | <b>Equal Splits:</b> <code>{eff_eq}</code>\n\
-<b>Split Ext Suffix:</b> <code>{eff_ext}</code> | <b>Media Group:</b> <code>{eff_mg}</code>\n\
-<b>Prefix:</b> <code>{}</code> | <b>Thumbnail:</b> <code>{}</code>\n\
+<b>Ext Suffix:</b> <code>{eff_ext}</code> | <b>Media Group:</b> <code>{eff_mg}</code>\n\
+<b>Split Size:</b> <code>{split_label}</code> | <b>Thumbnail:</b> <code>{}</code>\n\
+<b>Prefix:</b> <code>{}</code>\n\
 <b>Caption:</b> <code>{}</code>\n\
-<b>Dump Chat:</b> <code>{eff_dump}</code> | <b>Split Size:</b> <code>{split_label}</code>\n\
 <b>Excluded Ext:</b> <code>{}</code>\n\
 <b>Included Ext:</b> <code>{}</code>\n\
 <b>Name Substitute:</b> <code>{}</code>",
-            escape_html(empty_or(eff_prefix, "None")),
             if has_thumb { "Custom" } else { "None" },
+            escape_html(empty_or(eff_prefix, "None")),
             escape_html(empty_or(eff_caption, "Default")),
             escape_html(empty_or(eff_excl, "None")),
             escape_html(empty_or(eff_incl, "None")),
@@ -1626,7 +1656,6 @@ impl SettingsStore {
         for (label, key) in [
             ("Prefix", "LEECH_FILENAME_PREFIX"),
             ("Caption", "LEECH_CAPTION"),
-            ("Dump Chat", "LEECH_DUMP_CHAT"),
             ("Split Size", "LEECH_SPLIT_SIZE"),
             ("Excluded Ext", "EXCLUDED_EXTENSIONS"),
             ("Included Ext", "INCLUDED_EXTENSIONS"),
@@ -1708,9 +1737,9 @@ impl SettingsStore {
                     .get(2)
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(0);
-                let edit_mode = parts.get(3).copied() == Some("edit");
+                let edit_mode = parts.get(3).copied() != Some("view");
                 let _ = query.answer().send().await;
-                let (text, markup) = Self::bot_vars_page(page, edit_mode);
+                let (text, markup) = self.render_bot_vars_page(page, edit_mode).await;
                 if let Ok(msg) = query.load_message().await {
                     let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
                 }
@@ -1729,13 +1758,21 @@ impl SettingsStore {
                     .get(3)
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(0);
-                self.set_prompt(chat_id, uid, PendingKind::BotSetting { key: key.clone() })
-                    .await;
+                let loaded_msg = query.load_message().await.ok();
+                let menu_msg = loaded_msg.clone().map(Box::new);
+                self.set_prompt(
+                    chat_id,
+                    uid,
+                    PendingKind::BotSetting {
+                        key: key.clone(),
+                        page,
+                        menu_msg,
+                    },
+                )
+                .await;
                 let _ = query.answer().send().await;
-                let g = self.global.read().await;
-                let (text, markup) = Self::bot_var_editor(&g, &key, page, self.has_user_session());
-                drop(g);
-                if let Ok(msg) = query.load_message().await {
+                let (text, markup) = self.render_bot_var_editor(&key, page, None).await;
+                if let Some(msg) = loaded_msg {
                     let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
                 }
             }
@@ -1753,7 +1790,7 @@ impl SettingsStore {
                 let next = if current { "false" } else { "true" };
                 let _ = self.apply_bot_setting(key, next).await;
                 let _ = query.answer().text(format!("{key} = {next}")).send().await;
-                let (text, markup) = Self::bot_vars_page(page, true);
+                let (text, markup) = self.render_bot_vars_page(page, true).await;
                 if let Ok(msg) = query.load_message().await {
                     let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
                 }
@@ -1771,17 +1808,19 @@ impl SettingsStore {
                     Err(e) => e,
                 };
                 let _ = query.answer().text(&toast).send().await;
-                let (text, markup) = Self::bot_vars_page(page, true);
+                let (text, markup) = self.render_bot_vars_page(page, true).await;
                 if let Ok(msg) = query.load_message().await {
                     let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
                 }
             }
             "priv" => {
-                self.set_prompt(chat_id, uid, PendingKind::BotPrivateFile)
+                let loaded_msg = query.load_message().await.ok();
+                let menu_msg = loaded_msg.clone().map(Box::new);
+                self.set_prompt(chat_id, uid, PendingKind::BotPrivateFile { menu_msg })
                     .await;
                 let _ = query.answer().send().await;
-                let (text, markup) = self.bot_private_files_menu().await;
-                if let Ok(msg) = query.load_message().await {
+                let (text, markup) = self.bot_private_files_menu(None).await;
+                if let Some(msg) = loaded_msg {
                     let _ = msg.edit(html_message(&text).reply_markup(markup)).await;
                 }
             }
@@ -1924,17 +1963,12 @@ impl SettingsStore {
             }
             "ed" => {
                 let key = parts.get(3).copied().unwrap_or("").to_owned();
-                self.set_prompt(
-                    chat_id,
-                    clicker,
-                    PendingKind::UserSetting { key: key.clone() },
-                )
-                .await;
+                let menu_msg = query.load_message().await.ok().map(Box::new);
                 let _ = query.answer().send().await;
                 let extra_hint = if key == "LEECH_SPLIT_SIZE" {
                     let max = mltb_config::max_split_bytes(self.has_user_session());
                     format!(
-                        " Accepts bytes or e.g. <code>500MB</code>, <code>1.5GB</code>, <code>2GB</code> (0 = auto {}).",
+                        " Example: <code>500MB</code>, <code>1.5GB</code>, <code>2GB</code> (0 = auto {}).",
                         mltb_downloader::common::format_bytes(max)
                     )
                 } else if key == "LEECH_CAPTION" {
@@ -1944,7 +1978,7 @@ impl SettingsStore {
                     String::new()
                 };
                 let prompt = format!(
-                    "Send value for your <code>{key}</code> (60s timeout, send <code>-</code> to reset to default):{extra_hint}"
+                    "Send value for <code>{key}</code> (<code>-</code> to reset, 60s):{extra_hint}"
                 );
                 let mut bm = ButtonMaker::new();
                 bm.data_button(
@@ -1952,10 +1986,22 @@ impl SettingsStore {
                     format!("us:cx:{clicker}"),
                     ButtonPosition::Body,
                 );
-                let _ = query
+                let prompt_msg = query
                     .answer()
                     .reply(html_message(&prompt).reply_markup(bm.build_menu(1, 1, 1)))
-                    .await;
+                    .await
+                    .ok()
+                    .map(Box::new);
+                self.set_prompt(
+                    chat_id,
+                    clicker,
+                    PendingKind::UserSetting {
+                        key,
+                        menu_msg,
+                        prompt_msg,
+                    },
+                )
+                .await;
             }
             "cx" => {
                 self.clear_prompt(chat_id, clicker).await;
@@ -2263,12 +2309,14 @@ mod tests {
 
     #[test]
     fn bot_vars_paginate_cleanly_in_view_and_edit_modes() {
-        let (t0, _) = SettingsStore::bot_vars_page(0, false);
-        assert!(t0.contains("Page: <code>0</code>"));
-        assert!(t0.contains("State: <code>view</code>"));
-        let (t1, _) = SettingsStore::bot_vars_page(1, true);
-        assert!(t1.contains("Page: <code>1</code>"));
-        assert!(t1.contains("State: <code>edit</code>"));
+        let g = sample_global();
+        let (t0, _) = SettingsStore::bot_vars_page(&g, 0, false);
+        assert!(t0.contains("Page <code>1/"));
+        assert!(t0.contains("<b>STATUS_UPDATE_INTERVAL:</b> <code>3</code>"));
+        assert!(t0.contains("<b>LEECH_SPLIT_SIZE:</b> <code>0</code>"));
+        let (t1, _) = SettingsStore::bot_vars_page(&g, 1, true);
+        assert!(t1.contains("Page <code>2/"));
+        assert!(t1.contains("<b>QUEUE_ALL:</b> <code>0</code>"));
     }
 
     #[tokio::test]

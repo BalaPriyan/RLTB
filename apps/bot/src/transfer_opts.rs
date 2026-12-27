@@ -90,6 +90,7 @@ pub async fn ensure_dm_started(message: &GrMessage, settings: &SettingsStore) ->
 }
 
 /// Build a direct Telegram message link for a supergroup/channel dump message.
+#[cfg(test)]
 #[must_use]
 pub fn dump_message_link(dump_chat_id: i64, msg_id: i32) -> Option<String> {
     const SUPERGROUP_OFFSET: i64 = -1_000_000_000_000;
@@ -373,20 +374,13 @@ pub fn check_upload_capability(
     }
     if !user_upload_ready {
         return Err(format!(
-            "Split size {} exceeds the bot limit ({}). Use -sp 2000MB (or ask the bot owner to configure a Telegram Premium USER_SESSION_STRING for 4000 MiB uploads).",
-            format_bytes(effective_split),
+            "Single files over {} aren't enabled yet. Pass -sp 2000MB to split automatically.",
             format_bytes(MAX_BOT_UPLOAD_BYTES),
         ));
     }
-    if !dump_chat_configured {
+    if !dump_chat_configured || !dump_ready {
         return Err(format!(
-            "Single parts above {} require LEECH_DUMP_CHAT to be configured by the bot owner — pass -sp 2000MB to split for direct bot upload.",
-            format_bytes(MAX_BOT_UPLOAD_BYTES),
-        ));
-    }
-    if !dump_ready {
-        return Err(format!(
-            "Cannot upload parts above {}: the shared dump chat is not ready yet (bot/user account must both be members of LEECH_DUMP_CHAT), or pass -sp 2000MB.",
+            "Single files over {} aren't available right now. Pass -sp 2000MB to split automatically.",
             format_bytes(MAX_BOT_UPLOAD_BYTES),
         ));
     }
@@ -1066,7 +1060,7 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(
-            err_no_prem.contains("USER_SESSION_STRING"),
+            err_no_prem.contains("-sp 2000MB"),
             "unexpected: {err_no_prem}"
         );
 
@@ -1075,7 +1069,7 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(
-            err_no_dump.contains("LEECH_DUMP_CHAT"),
+            err_no_dump.contains("-sp 2000MB"),
             "unexpected: {err_no_dump}"
         );
         assert!(check_upload_capability(Some(&[six_gb]), user_max, true, true, false).is_err());

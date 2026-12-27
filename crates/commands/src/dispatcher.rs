@@ -205,7 +205,7 @@ mod tests {
         assert_eq!(calls.replies.len(), 1);
         assert_eq!(
             calls.replies[0].0,
-            "Hey Alice,\n\nI am mirror and leech telegram bot created with rust\n\ntype /help to see available cmds"
+            "Hey Alice,\n\nSend a link or file and I'll deliver it straight to your DM.\nUse /help to view commands."
         );
         assert_eq!(calls.replies[0].1.len(), 1);
         assert_eq!(calls.replies[0].1[0].len(), 2);
@@ -254,7 +254,7 @@ mod tests {
         let calls = target.calls.lock().unwrap();
         assert_eq!(calls.replies[0].0, "<hi & bye>");
         assert_eq!(calls.replies[1].0, "original text");
-        assert!(calls.replies[2].0.contains("Usage:"));
+        assert!(calls.replies[2].0.contains("/echo"));
     }
 
     #[tokio::test]
@@ -294,7 +294,7 @@ mod tests {
 
         let calls = target.calls.lock().unwrap();
         assert_eq!(calls.replies.len(), 2);
-        assert!(calls.replies[0].0.contains("not an authorized user"));
+        assert!(calls.replies[0].0.contains("not authorized"));
         assert!(calls.replies[1].0.contains("not authorized"));
         assert!(calls.edits.is_empty());
     }

@@ -145,7 +145,7 @@ mod tests {
         );
         assert_eq!(
             rendered,
-            "Hey Balap,\n\nI am mirror and leech telegram bot created with rust\n\ntype /help to see available cmds"
+            "Hey Balap,\n\nSend a link or file and I'll deliver it straight to your DM.\nUse /help to view commands."
         );
     }
 

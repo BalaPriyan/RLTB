@@ -120,48 +120,182 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                             {
                                 let raw = message.text();
                                 let reply_html = match pending {
-                                    PendingKind::BotSetting { key } => {
+                                    PendingKind::BotSetting {
+                                        key,
+                                        page,
+                                        menu_msg,
+                                    } => {
                                         if !access.can_admin(Some(uid)) {
                                             mltb_core::ui().get("common.owner_only").to_owned()
                                         } else {
+                                            let _ = message.delete().await;
                                             match settings_store.apply_bot_setting(&key, raw).await
                                             {
-                                                Ok(v) => format!(
-                                                    "✅ Updated <code>{key}</code> = <code>{}</code>",
-                                                    escape_html(&v)
-                                                ),
-                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                                Ok(_) => {
+                                                    if let Some(m) = menu_msg {
+                                                        let (text, markup) = settings_store
+                                                            .render_bot_vars_page(page, true)
+                                                            .await;
+                                                        let _ = m
+                                                            .edit(
+                                                                html_message(&text)
+                                                                    .reply_markup(markup),
+                                                            )
+                                                            .await;
+                                                    }
+                                                    return;
+                                                }
+                                                Err(e) => {
+                                                    if let Some(m) = menu_msg {
+                                                        let (text, markup) = settings_store
+                                                            .render_bot_var_editor(
+                                                                &key,
+                                                                page,
+                                                                Some(&e),
+                                                            )
+                                                            .await;
+                                                        let _ = m
+                                                            .edit(
+                                                                html_message(&text)
+                                                                    .reply_markup(markup),
+                                                            )
+                                                            .await;
+                                                        settings_store
+                                                            .set_prompt(
+                                                                chat_id,
+                                                                uid,
+                                                                PendingKind::BotSetting {
+                                                                    key,
+                                                                    page,
+                                                                    menu_msg: Some(m),
+                                                                },
+                                                            )
+                                                            .await;
+                                                        return;
+                                                    }
+                                                    format!("❌ {}", escape_html(&e))
+                                                }
                                             }
                                         }
                                     }
-                                    PendingKind::BotPrivateFile => {
+                                    PendingKind::BotPrivateFile { menu_msg } => {
                                         if !access.can_admin(Some(uid)) {
                                             mltb_core::ui().get("common.owner_only").to_owned()
                                         } else {
-                                            match settings_store
+                                            let res = settings_store
                                                 .handle_private_file_input(&client, &message)
-                                                .await
-                                            {
-                                                Ok(msg) => msg,
-                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                                .await;
+                                            let _ = message.delete().await;
+                                            match res {
+                                                Ok(_) => {
+                                                    if let Some(m) = menu_msg {
+                                                        let (text, markup) = settings_store
+                                                            .render_bot_private_files_menu(None)
+                                                            .await;
+                                                        let _ = m
+                                                            .edit(
+                                                                html_message(&text)
+                                                                    .reply_markup(markup),
+                                                            )
+                                                            .await;
+                                                    }
+                                                    return;
+                                                }
+                                                Err(e) => {
+                                                    if let Some(m) = menu_msg {
+                                                        let (text, markup) = settings_store
+                                                            .render_bot_private_files_menu(Some(&e))
+                                                            .await;
+                                                        let _ = m
+                                                            .edit(
+                                                                html_message(&text)
+                                                                    .reply_markup(markup),
+                                                            )
+                                                            .await;
+                                                        settings_store
+                                                            .set_prompt(
+                                                                chat_id,
+                                                                uid,
+                                                                PendingKind::BotPrivateFile {
+                                                                    menu_msg: Some(m),
+                                                                },
+                                                            )
+                                                            .await;
+                                                        return;
+                                                    }
+                                                    format!("❌ {}", escape_html(&e))
+                                                }
                                             }
                                         }
                                     }
-                                    PendingKind::UserSetting { key } => {
+                                    PendingKind::UserSetting {
+                                        key,
+                                        menu_msg,
+                                        prompt_msg,
+                                    } => {
                                         if !access.is_authorized(Some(uid), chat_id) {
                                             mltb_core::ui()
                                                 .get("common.unauthorized_command")
                                                 .to_owned()
                                         } else {
+                                            let _ = message.delete().await;
                                             match settings_store
                                                 .apply_user_setting(uid, &key, raw)
                                                 .await
                                             {
-                                                Ok(v) => format!(
-                                                    "✅ Updated your <code>{key}</code> = <code>{}</code>",
-                                                    escape_html(&v)
-                                                ),
-                                                Err(e) => format!("❌ {}", escape_html(&e)),
+                                                Ok(_) => {
+                                                    if let Some(p) = prompt_msg {
+                                                        let _ = p.delete().await;
+                                                    }
+                                                    if let Some(m) = menu_msg {
+                                                        let (text, markup) = settings_store
+                                                            .render_user_settings_menu(uid)
+                                                            .await;
+                                                        let _ = m
+                                                            .edit(
+                                                                html_message(&text)
+                                                                    .reply_markup(markup),
+                                                            )
+                                                            .await;
+                                                    }
+                                                    return;
+                                                }
+                                                Err(e) => {
+                                                    if let Some(p) = prompt_msg {
+                                                        let mut bm =
+                                                            mltb_telegram::ButtonMaker::new();
+                                                        bm.data_button(
+                                                            mltb_core::ui().get("buttons.cancel"),
+                                                            format!("us:cx:{uid}"),
+                                                            mltb_telegram::ButtonPosition::Body,
+                                                        );
+                                                        let err_text = format!(
+                                                            "<b>{key}</b>\n❌ {}\n<i>Try again or send </i><code>-</code><i> to reset. (60s)</i>",
+                                                            escape_html(&e)
+                                                        );
+                                                        let _ = p
+                                                            .edit(
+                                                                html_message(&err_text)
+                                                                    .reply_markup(
+                                                                        bm.build_menu(1, 1, 1),
+                                                                    ),
+                                                            )
+                                                            .await;
+                                                        settings_store
+                                                            .set_prompt(
+                                                                chat_id,
+                                                                uid,
+                                                                PendingKind::UserSetting {
+                                                                    key,
+                                                                    menu_msg,
+                                                                    prompt_msg: Some(p),
+                                                                },
+                                                            )
+                                                            .await;
+                                                        return;
+                                                    }
+                                                    format!("❌ {}", escape_html(&e))
+                                                }
                                             }
                                         }
                                     }
