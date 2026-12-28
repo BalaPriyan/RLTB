@@ -1,10 +1,11 @@
 //! Multi-connection parallel MTProto file downloader (`upload.GetFile`).
 //!
 //! Bypasses single-stream RTT bottlenecks on Telegram files larger than `10 MiB` by
-//! opening `N` dedicated `SenderPool` sockets (`DOWNLOAD_CONNECTIONS`, default `6`, max `12`)
-//! to the target DC, pipelining `512 KiB` chunks across lock-free atomic part claims,
-//! flushing sequentially via a bounded reorder buffer + `4 MiB` `BufWriter`, and retrying
-//! individual failed chunks on `FLOOD_WAIT`, transient socket drops, or DC migrations.
+//! opening `N` dedicated `SenderPool` sockets (`DOWNLOAD_CONNECTIONS`, default `4`, max `12`)
+//! to the target DC, pipelining `512 KiB` chunks across lock-free atomic part claims with a
+//! shared `FLOOD_WAIT` cooldown + adaptive pacing across sibling workers, flushing sequentially
+//! via a bounded reorder buffer + `4 MiB` `BufWriter`, and falling back cleanly to single-stream
+//! `iter_download` if Telegram still throttles parallel `upload.GetFile`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -39,13 +40,14 @@ pub const DL_CHUNK_SIZE: usize = 512 * 1024;
 pub const PARALLEL_DL_THRESHOLD: u64 = 10 * 1024 * 1024;
 
 /// Default parallel MTProto connections per Telegram file download (`1..=12`).
-pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 6;
+pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 4;
 
 /// Upper bound on parallel MTProto download connections.
 pub const MAX_DOWNLOAD_CONNECTIONS: usize = 12;
 
-/// Concurrent `GetFile` RPC workers pipelined per TCP connection (`6 * 6 = 36` inflight RPCs).
-const DL_WORKERS_PER_CONNECTION: usize = 6;
+/// Concurrent `GetFile` RPC workers pipelined per TCP connection (`4 * 3 = 12` inflight RPCs).
+/// Kept moderate to avoid tripping Telegram's strict per-bot `upload.GetFile` `FLOOD_WAIT`.
+const DL_WORKERS_PER_CONNECTION: usize = 3;
 
 /// `BufWriter` size for sequential disk output (`4 MiB`).
 const DISK_WRITE_BUF_BYTES: usize = 4 * 1024 * 1024;
@@ -55,8 +57,55 @@ const MAX_REORDER_CHUNKS: usize = 96;
 
 const FILE_MIGRATE_ERROR_CODE: i32 = 303;
 const MAX_PART_RETRIES: usize = 4;
+const MAX_FLOOD_RETRIES: usize = 8;
 const MAX_SINGLE_STREAM_RETRIES: usize = 8;
 const MAX_FLOOD_WAIT_SECS: u64 = 120;
+const FLOOD_PACING_STEP_MS: u64 = 40;
+const FLOOD_PACING_MAX_MS: u64 = 250;
+
+/// Shared `FLOOD_WAIT` coordinator so one throttled worker pauses **all** sibling
+/// `upload.GetFile` workers together and gently paces subsequent RPCs instead of
+/// triggering cascading flood storms.
+struct FloodCooldown {
+    origin: Instant,
+    until_ms: AtomicU64,
+    pacing_ms: AtomicU64,
+}
+
+impl FloodCooldown {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            until_ms: AtomicU64::new(0),
+            pacing_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn record_flood(&self, delay: Duration) {
+        let now_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let add_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.until_ms
+            .fetch_max(now_ms.saturating_add(add_ms), Ordering::Relaxed);
+        let cur = self.pacing_ms.load(Ordering::Relaxed);
+        let next = cur
+            .saturating_add(FLOOD_PACING_STEP_MS)
+            .min(FLOOD_PACING_MAX_MS);
+        self.pacing_ms.store(next, Ordering::Relaxed);
+    }
+
+    async fn wait_before_rpc(&self, cancelled: &Arc<AtomicBool>) -> bool {
+        let now_ms = u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let until = self.until_ms.load(Ordering::Relaxed);
+        if until > now_ms {
+            let wait = Duration::from_millis(until - now_ms);
+            if !sleep_or_cancel(wait, cancelled).await {
+                return false;
+            }
+        }
+        let pace = self.pacing_ms.load(Ordering::Relaxed);
+        pace == 0 || sleep_or_cancel(Duration::from_millis(pace), cancelled).await
+    }
+}
 
 /// Progress snapshot emitted periodically during Telegram media download.
 #[derive(Debug, Clone, Copy)]
@@ -113,7 +162,7 @@ where
             session_data,
             connections: conns,
         };
-        let bytes = run_parallel_get_file(
+        match run_parallel_get_file(
             primary_client,
             &pool_cfg,
             target_dc,
@@ -124,8 +173,21 @@ where
             secrets,
             &mut on_progress,
         )
-        .await?;
-        return Ok((bytes, format!("Cloud ({conns}x)")));
+        .await
+        {
+            Ok(bytes) => return Ok((bytes, format!("Cloud ({conns}x)"))),
+            Err(err) => {
+                let msg = err.to_string();
+                if !cancelled.load(Ordering::Relaxed) && parse_flood_wait_secs(&msg).is_some() {
+                    warn!(
+                        error = %redact_error(&msg, secrets),
+                        "parallel upload.GetFile hit FLOOD_WAIT; falling back to paced single-stream download"
+                    );
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     }
 
     let bytes = download_single_stream(
@@ -257,6 +319,7 @@ where
 
     let next_chunk = Arc::new(AtomicU64::new(0));
     let downloaded_counter = Arc::new(AtomicU64::new(0));
+    let cooldown = Arc::new(FloodCooldown::new());
     let (tx, mut rx) = mpsc::channel::<(u64, Vec<u8>)>(total_workers * 2);
 
     let mut worker_set: JoinSet<Result<(), BotError>> = JoinSet::new();
@@ -269,6 +332,7 @@ where
         let cancel_flag = Arc::clone(&cancelled);
         let tx_chunk = tx.clone();
         let worker_secrets = secrets.to_vec();
+        let worker_cd = Arc::clone(&cooldown);
 
         worker_set.spawn(async move {
             let mut active_dc = initial_dc;
@@ -289,12 +353,13 @@ where
                 let limit = i32::try_from(DL_CHUNK_SIZE).unwrap_or(524_288);
 
                 let mut attempt = 0usize;
+                let mut flood_attempt = 0usize;
                 loop {
-                    if cancel_flag.load(Ordering::Relaxed) {
+                    if !worker_cd.wait_before_rpc(&cancel_flag).await {
                         return Err(BotError::Download("Stopped by User!".into()));
                     }
                     let req = tl::functions::upload::GetFile {
-                        precise: true,
+                        precise: false,
                         cdn_supported: false,
                         location: loc.clone(),
                         offset,
@@ -343,18 +408,36 @@ where
                         }
                         Err(err) => {
                             let clean = redact_error(&err, &worker_secrets);
+                            if let Some(wait_secs) = parse_flood_wait_secs(&clean)
+                                && wait_secs <= MAX_FLOOD_WAIT_SECS
+                            {
+                                if flood_attempt >= MAX_FLOOD_RETRIES {
+                                    return Err(BotError::Download(format!(
+                                        "MTProto download chunk {chunk_idx} failed: {clean}"
+                                    )));
+                                }
+                                let delay = flood_wait_delay(wait_secs);
+                                worker_cd.record_flood(delay);
+                                flood_attempt += 1;
+                                warn!(
+                                    chunk = chunk_idx,
+                                    flood_attempt,
+                                    delay_secs = delay.as_secs(),
+                                    error = %clean,
+                                    "upload.GetFile hit FLOOD_WAIT; pausing all download workers and pacing"
+                                );
+                                if !sleep_or_cancel(delay, &cancel_flag).await {
+                                    return Err(BotError::Download("Stopped by User!".into()));
+                                }
+                                continue;
+                            }
                             if attempt >= MAX_PART_RETRIES || !is_retryable_transfer_error(&clean) {
                                 return Err(BotError::Download(format!(
                                     "MTProto download chunk {chunk_idx} failed: {clean}"
                                 )));
                             }
-                            let delay = if let Some(wait_secs) = parse_flood_wait_secs(&clean)
-                                && wait_secs <= MAX_FLOOD_WAIT_SECS
-                            {
-                                flood_wait_delay(wait_secs)
-                            } else {
-                                Duration::from_secs(u64::try_from(attempt + 1).unwrap_or(1) * 2)
-                            };
+                            let delay =
+                                Duration::from_secs(u64::try_from(attempt + 1).unwrap_or(1) * 2);
                             attempt += 1;
                             warn!(
                                 chunk = chunk_idx,
@@ -741,5 +824,19 @@ mod tests {
             assert_eq!(&of_got[idx * 4..(idx + 1) * 4], expected.as_bytes());
         }
         let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn flood_cooldown_escalates_pacing_and_caps_at_max() {
+        let cd = FloodCooldown::new();
+        assert_eq!(cd.pacing_ms.load(Ordering::Relaxed), 0);
+        cd.record_flood(Duration::from_millis(50));
+        assert_eq!(cd.pacing_ms.load(Ordering::Relaxed), FLOOD_PACING_STEP_MS);
+        for _ in 0..20 {
+            cd.record_flood(Duration::from_millis(10));
+        }
+        assert_eq!(cd.pacing_ms.load(Ordering::Relaxed), FLOOD_PACING_MAX_MS);
+        let cancel = Arc::new(AtomicBool::new(false));
+        assert!(cd.wait_before_rpc(&cancel).await);
     }
 }

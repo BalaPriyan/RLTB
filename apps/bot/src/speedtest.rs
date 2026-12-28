@@ -14,7 +14,11 @@ use mltb_telegram::html_message;
 use tokio::task::JoinSet;
 
 const CONFIG_URL: &str = "https://www.speedtest.net/speedtest-config.php";
-const SERVERS_URL: &str = "https://www.speedtest.net/api/js/servers?engine=js&limit=5";
+const SERVERS_URL: &str = "https://www.speedtest.net/api/js/servers?engine=js&limit=10";
+const CF_DOWN_URL: &str = "https://speed.cloudflare.com/__down?bytes=25000000";
+const CF_PING_URL: &str = "https://speed.cloudflare.com/__down?bytes=0";
+const CF_UP_URL: &str = "https://speed.cloudflare.com/__up";
+const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Upload payload chunk size (1 MiB) posted per concurrent request.
 const UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
@@ -181,21 +185,44 @@ fn utc_timestamp_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-async fn measure_latency(http: &reqwest::Client, server: &ServerInfo) -> Option<f64> {
-    let url = sibling_url(&server.upload_url, "latency.txt");
-    let mut best: Option<f64> = None;
-    for _ in 0..2 {
-        let start = Instant::now();
-        let resp = tokio::time::timeout(Duration::from_secs(4), http.get(&url).send())
+fn candidate_upload_urls(raw_url: &str) -> Vec<String> {
+    let mut urls = vec![raw_url.to_owned()];
+    if let Some(rest) = raw_url.strip_prefix("https://")
+        && let Some((host_port, path)) = rest.split_once('/')
+        && let Some(host) = host_port.strip_suffix(":8080")
+    {
+        urls.push(format!("https://{host}/{path}"));
+        urls.push(format!("http://{host_port}/{path}"));
+    }
+    urls
+}
+
+async fn measure_latency(http: &reqwest::Client, server: &mut ServerInfo) -> Option<f64> {
+    for candidate_url in candidate_upload_urls(&server.upload_url) {
+        let url = sibling_url(&candidate_url, "latency.txt");
+        let mut best: Option<f64> = None;
+        for _ in 0..2 {
+            let start = Instant::now();
+            let resp = tokio::time::timeout(
+                Duration::from_secs(4),
+                http.get(&url).header("User-Agent", BROWSER_UA).send(),
+            )
             .await
-            .ok()?
-            .ok()?;
-        if resp.status().is_success() {
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
-            best = Some(best.map_or(ms, |b| b.min(ms)));
+            .ok()
+            .and_then(Result::ok);
+            if let Some(r) = resp
+                && r.status().is_success()
+            {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                best = Some(best.map_or(ms, |b| b.min(ms)));
+            }
+        }
+        if let Some(ms) = best {
+            server.upload_url = candidate_url;
+            return Some(ms);
         }
     }
-    best
+    None
 }
 
 async fn run_download_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f64) {
@@ -207,8 +234,11 @@ async fn run_download_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f
     ];
     let mut chosen = candidates[0].clone();
     for url in &candidates {
-        if let Ok(Ok(resp)) =
-            tokio::time::timeout(Duration::from_secs(4), http.head(url).send()).await
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            http.head(url).header("User-Agent", BROWSER_UA).send(),
+        )
+        .await
             && resp.status().is_success()
         {
             chosen = url.clone();
@@ -230,7 +260,12 @@ async fn run_download_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f
                 if remaining.is_zero() {
                     break;
                 }
-                match tokio::time::timeout(remaining, c.get(&u).send()).await {
+                match tokio::time::timeout(
+                    remaining,
+                    c.get(&u).header("User-Agent", BROWSER_UA).send(),
+                )
+                .await
+                {
                     Ok(Ok(mut resp)) if resp.status().is_success() => {
                         let mut stream_ok = true;
                         while Instant::now() < deadline {
@@ -293,7 +328,15 @@ async fn run_upload_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f64
                     break;
                 }
                 let body = reqwest::Body::from(&UPLOAD_BUF[..]);
-                match tokio::time::timeout(remaining, c.post(&u).body(body).send()).await {
+                match tokio::time::timeout(
+                    remaining,
+                    c.post(&u)
+                        .header("User-Agent", BROWSER_UA)
+                        .body(body)
+                        .send(),
+                )
+                .await
+                {
                     Ok(Ok(resp)) if resp.status().is_success() => {
                         sent = sent.saturating_add(UPLOAD_CHUNK_BYTES as u64);
                         if sent >= 16 * 1024 * 1024 {
@@ -317,24 +360,39 @@ async fn run_upload_phase(http: &reqwest::Client, upload_url: &str) -> (u64, f64
     (total_sent, total_sent as f64 / elapsed)
 }
 
-/// Run a live Ookla HTTP speedtest and return measured metrics.
-pub async fn run_speedtest(http: &reqwest::Client) -> Result<SpeedtestResult, BotError> {
-    let cfg_xml = http
+fn default_client_info() -> ClientInfo {
+    ClientInfo {
+        ip: "N/A".to_owned(),
+        lat: "N/A".to_owned(),
+        lon: "N/A".to_owned(),
+        country: "N/A".to_owned(),
+        isp: "Unknown".to_owned(),
+        isprating: "N/A".to_owned(),
+    }
+}
+
+async fn run_ookla_speedtest(http: &reqwest::Client) -> Result<SpeedtestResult, BotError> {
+    let client = match http
         .get(CONFIG_URL)
+        .header("User-Agent", BROWSER_UA)
+        .header("Accept", "application/xml,text/xml,*/*")
         .send()
         .await
-        .map_err(|e| BotError::Download(format!("speedtest config request failed: {e}")))?
-        .error_for_status()
-        .map_err(|e| BotError::Download(format!("speedtest config HTTP error: {e}")))?
-        .text()
-        .await
-        .map_err(|e| BotError::Download(format!("speedtest config read failed: {e}")))?;
-
-    let client = parse_client_config(&cfg_xml)
-        .ok_or_else(|| BotError::Download("could not parse speedtest client config".into()))?;
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .text()
+            .await
+            .ok()
+            .and_then(|xml| parse_client_config(&xml))
+            .unwrap_or_else(default_client_info),
+        _ => default_client_info(),
+    };
 
     let servers_json: serde_json::Value = http
         .get(SERVERS_URL)
+        .header("User-Agent", BROWSER_UA)
+        .header("Accept", "application/json,*/*")
+        .header("Referer", "https://www.speedtest.net/")
         .send()
         .await
         .map_err(|e| BotError::Download(format!("speedtest servers request failed: {e}")))?
@@ -353,7 +411,7 @@ pub async fn run_speedtest(http: &reqwest::Client) -> Result<SpeedtestResult, Bo
 
     let mut best_server: Option<ServerInfo> = None;
     for mut s in candidates {
-        if let Some(lat_ms) = measure_latency(http, &s).await {
+        if let Some(lat_ms) = measure_latency(http, &mut s).await {
             s.latency_ms = lat_ms;
             let is_better = best_server
                 .as_ref()
@@ -369,6 +427,11 @@ pub async fn run_speedtest(http: &reqwest::Client) -> Result<SpeedtestResult, Bo
 
     let (bytes_received, download_bps) = run_download_phase(http, &server.upload_url).await;
     let (bytes_sent, upload_bps) = run_upload_phase(http, &server.upload_url).await;
+    if bytes_received == 0 && bytes_sent == 0 {
+        return Err(BotError::Download(
+            "speedtest server returned zero bytes".into(),
+        ));
+    }
 
     Ok(SpeedtestResult {
         upload_bps,
@@ -380,6 +443,105 @@ pub async fn run_speedtest(http: &reqwest::Client) -> Result<SpeedtestResult, Bo
         server,
         client,
     })
+}
+
+/// Fallback speedtest using Cloudflare's public edge speed endpoints when Ookla is blocked.
+async fn run_cloudflare_speedtest(http: &reqwest::Client) -> Result<SpeedtestResult, BotError> {
+    let mut ping_ms: Option<f64> = None;
+    for _ in 0..2 {
+        let start = Instant::now();
+        if let Ok(Ok(resp)) = tokio::time::timeout(
+            Duration::from_secs(4),
+            http.get(CF_PING_URL)
+                .header("User-Agent", BROWSER_UA)
+                .send(),
+        )
+        .await
+            && resp.status().is_success()
+        {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            ping_ms = Some(ping_ms.map_or(ms, |b| b.min(ms)));
+        }
+    }
+    let ping = ping_ms
+        .ok_or_else(|| BotError::Download("could not reach Cloudflare speedtest edge".into()))?;
+
+    let dl_start = Instant::now();
+    let dl_deadline = Instant::now() + PHASE_BUDGET;
+    let mut bytes_received = 0u64;
+    let mut dl_set = JoinSet::new();
+    for _ in 0..PARALLEL_STREAMS {
+        let c = http.clone();
+        dl_set.spawn(async move {
+            let mut got = 0u64;
+            let rem = dl_deadline.saturating_duration_since(Instant::now());
+            if let Ok(Ok(mut resp)) = tokio::time::timeout(
+                rem,
+                c.get(CF_DOWN_URL).header("User-Agent", BROWSER_UA).send(),
+            )
+            .await
+                && resp.status().is_success()
+            {
+                while Instant::now() < dl_deadline {
+                    let r = dl_deadline.saturating_duration_since(Instant::now());
+                    if r.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(r, resp.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            got = got.saturating_add(chunk.len() as u64);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            got
+        });
+    }
+    while let Some(res) = dl_set.join_next().await {
+        if let Ok(n) = res {
+            bytes_received = bytes_received.saturating_add(n);
+        }
+    }
+    let dl_elapsed = dl_start.elapsed().as_secs_f64().max(0.001);
+    let download_bps = bytes_received as f64 / dl_elapsed;
+
+    let (bytes_sent, upload_bps) = run_upload_phase(http, CF_UP_URL).await;
+
+    Ok(SpeedtestResult {
+        upload_bps,
+        download_bps,
+        ping_ms: ping,
+        timestamp_utc: utc_timestamp_now(),
+        bytes_sent,
+        bytes_received,
+        server: ServerInfo {
+            upload_url: CF_UP_URL.to_owned(),
+            name: "Cloudflare Edge".to_owned(),
+            country: "Global".to_owned(),
+            cc: "CF".to_owned(),
+            sponsor: "Cloudflare".to_owned(),
+            lat: "N/A".to_owned(),
+            lon: "N/A".to_owned(),
+            latency_ms: ping,
+        },
+        client: default_client_info(),
+    })
+}
+
+/// Run a live HTTP speedtest (Ookla first, automatic Cloudflare fallback if Ookla is blocked).
+pub async fn run_speedtest(http: &reqwest::Client) -> Result<SpeedtestResult, BotError> {
+    match run_ookla_speedtest(http).await {
+        Ok(res) => Ok(res),
+        Err(ookla_err) => {
+            tracing::warn!(error = %ookla_err, "Ookla speedtest failed; falling back to Cloudflare edge");
+            run_cloudflare_speedtest(http).await.map_err(|cf_err| {
+                BotError::Download(format!(
+                    "Ookla failed ({ookla_err}); fallback failed ({cf_err})"
+                ))
+            })
+        }
+    }
 }
 
 /// Handle `/speedtest` (alias `/sp`) using the WZML-style HTML card.
@@ -483,5 +645,18 @@ mod tests {
         let ts = utc_timestamp_now();
         assert_eq!(ts.len(), 20);
         assert!(ts.ends_with('Z'));
+    }
+
+    #[test]
+    fn candidate_upload_urls_includes_443_and_http_fallbacks_for_8080() {
+        let urls = candidate_upload_urls("https://example.com:8080/speedtest/upload.php");
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com:8080/speedtest/upload.php",
+                "https://example.com/speedtest/upload.php",
+                "http://example.com:8080/speedtest/upload.php",
+            ]
+        );
     }
 }

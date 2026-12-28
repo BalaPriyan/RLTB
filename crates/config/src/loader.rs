@@ -32,7 +32,7 @@ pub const DEFAULT_BASE_URL_PORT: u16 = 8080;
 pub const DEFAULT_UPLOAD_CONNECTIONS: usize = 4;
 
 /// Default parallel MTProto connections per Telegram media download (`DOWNLOAD_CONNECTIONS`, `1..=12`).
-pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 6;
+pub const DEFAULT_DOWNLOAD_CONNECTIONS: usize = 4;
 
 /// Default parallel HTTP Range connections per `/leech` download (`HTTP_CONNECTIONS`, `1..=16`).
 pub const DEFAULT_HTTP_CONNECTIONS: usize = 8;
