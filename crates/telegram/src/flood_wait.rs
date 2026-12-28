@@ -6,11 +6,13 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::warn;
 
-/// Extract wait seconds from a `grammers` RPC error string like `FLOOD_WAIT_42`.
+/// Extract wait seconds from a `grammers` RPC error string like either:
+/// - `FLOOD_WAIT_42` / `FLOOD_PREMIUM_WAIT_10`
+/// - `rpc error 420: FLOOD_WAIT caused by upload.getFile (value: 14)`
 #[must_use]
 pub fn parse_flood_wait_secs(err_text: &str) -> Option<u64> {
-    let markers = ["FLOOD_WAIT_", "FLOOD_PREMIUM_WAIT_"];
-    for marker in markers {
+    // Legacy/raw Telegram format: FLOOD_WAIT_42
+    for marker in ["FLOOD_WAIT_", "FLOOD_PREMIUM_WAIT_"] {
         if let Some(pos) = err_text.find(marker) {
             let digits: String = err_text[pos + marker.len()..]
                 .chars()
@@ -19,6 +21,17 @@ pub fn parse_flood_wait_secs(err_text: &str) -> Option<u64> {
             if let Ok(secs) = digits.parse::<u64>() {
                 return Some(secs);
             }
+        }
+    }
+    // `grammers-mtsender` 0.12+ Display format:
+    // `rpc error 420: FLOOD_WAIT caused by ... (value: 14)`
+    if (err_text.contains("FLOOD_WAIT") || err_text.contains("FLOOD_PREMIUM_WAIT"))
+        && let Some(pos) = err_text.find("(value:")
+    {
+        let rest = err_text[pos + "(value:".len()..].trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(secs) = digits.parse::<u64>() {
+            return Some(secs);
         }
     }
     None
@@ -75,6 +88,14 @@ mod tests {
         assert_eq!(
             parse_flood_wait_secs("FLOOD_PREMIUM_WAIT_10 (caused by ...)"),
             Some(10)
+        );
+        assert_eq!(
+            parse_flood_wait_secs("rpc error 420: FLOOD_WAIT caused by upload.getFile (value: 14)"),
+            Some(14)
+        );
+        assert_eq!(
+            parse_flood_wait_secs("rpc error 420: FLOOD_PREMIUM_WAIT (value: 7)"),
+            Some(7)
         );
         assert_eq!(parse_flood_wait_secs("MESSAGE_NOT_MODIFIED"), None);
     }

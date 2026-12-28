@@ -394,6 +394,32 @@ where
                                 "MTProto DC {active_dc} download failed: AUTH_KEY_UNREGISTERED"
                             )));
                         }
+                        Err(InvocationError::Rpc(err))
+                            if err.code == 420 || err.name.starts_with("FLOOD") =>
+                        {
+                            let wait_secs = err.value.map(u64::from).unwrap_or(5);
+                            let clean = redact_error(&err, &worker_secrets);
+                            if wait_secs > MAX_FLOOD_WAIT_SECS || flood_attempt >= MAX_FLOOD_RETRIES
+                            {
+                                return Err(BotError::Download(format!(
+                                    "MTProto download chunk {chunk_idx} failed: {clean}"
+                                )));
+                            }
+                            let delay = flood_wait_delay(wait_secs);
+                            worker_cd.record_flood(delay);
+                            flood_attempt += 1;
+                            warn!(
+                                chunk = chunk_idx,
+                                flood_attempt,
+                                wait_secs,
+                                delay_secs = delay.as_secs(),
+                                error = %clean,
+                                "upload.GetFile hit FLOOD_WAIT; pausing all download workers and pacing"
+                            );
+                            if !sleep_or_cancel(delay, &cancel_flag).await {
+                                return Err(BotError::Download("Stopped by User!".into()));
+                            }
+                        }
                         Err(InvocationError::Rpc(err)) if err.code == FILE_MIGRATE_ERROR_CODE => {
                             if let Some(new_dc) = err.value.and_then(|v| i32::try_from(v).ok())
                                 && new_dc != active_dc
