@@ -66,6 +66,11 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
         .stream_updates(updates, UpdatesConfiguration { catch_up: false })
         .await
         .map_err(|e| BotError::MtProto(redact_error(&e, &secrets)))?;
+    info!(
+        bot_username = %ctx.bot_username,
+        cmd_suffix = %ctx.cmd_suffix,
+        "Update stream ready."
+    );
     let mut handler_tasks = JoinSet::new();
 
     let shutdown_reason: &'static str;
@@ -101,6 +106,14 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                             let chat_id = message.peer_id().bot_api_dialog_id().unwrap_or(0);
                             let sender_uid =
                                 message.sender_id().and_then(|id| id.bot_api_dialog_id());
+                            let is_slash = message.text().trim_start().starts_with('/');
+                            if is_slash {
+                                info!(
+                                    chat_id,
+                                    sender_uid = ?sender_uid,
+                                    "received slash message"
+                                );
+                            }
                             if let Ok(Some(peer_ref)) = message.peer_ref().await {
                                 ytdl.remember_peer(chat_id, peer_ref).await;
                                 leech.remember_peer(chat_id, peer_ref).await;
@@ -114,6 +127,14 @@ pub async fn run(boot: Bootstrapped) -> Result<(), BotError> {
                                 &ctx.bot_username,
                                 &ctx.cmd_suffix,
                             );
+                            if is_slash && parsed.is_none() {
+                                info!(
+                                    chat_id,
+                                    sender_uid = ?sender_uid,
+                                    cmd_suffix = %ctx.cmd_suffix,
+                                    "slash message did not match command parser"
+                                );
+                            }
                             if parsed.is_none()
                                 && let Some(uid) = sender_uid
                                 && let Some(pending) = settings_store.take_prompt(chat_id, uid).await
